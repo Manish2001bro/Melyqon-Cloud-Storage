@@ -1,0 +1,291 @@
+# Melyqon Cloud Storage - build every platform artifact, 100% on GitHub runners.
+#
+#   Melyqon-Cloud-Storage.apk        Android
+#   Melyqon-Cloud-Storage.exe        Windows installer (bundles WinFsp)
+#   Melyqon-Cloud-Storage.dmg        macOS
+#   Melyqon-Cloud-Storage.AppImage   Linux
+#   Melyqon-Cloud-Storage.ipa        iOS (unsigned - see docs/BUILD.md)
+#
+# Trigger: push of a tag v*, or run manually from the Actions tab.
+name: Build all - Melyqon Cloud Storage
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  FLUTTER_CHANNEL: stable
+  # Public half of the key that signs remote endpoint profiles (repo Variable).
+  PROFILE_PUBKEY: ${{ vars.MELYQON_PROFILE_PUBLIC_KEY }}
+  PROFILE_URL: ${{ vars.MELYQON_PROFILE_URL }}
+  # Desktop engine size budget (MB, stripped). Fails the build if exceeded.
+  CORE_MAX_MB: "24"
+
+jobs:
+  # ------------------------------------------------------------------ tests
+  test:
+    name: Test engine
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod, cache: true }
+      - run: go vet ./melyqon/... ./cmd/melyqon-core ./tools/...
+      - run: go test -race ./melyqon/...
+
+  # ---------------------------------------------------------- desktop engine
+  core-linux:
+    name: Engine (Linux)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod, cache: true }
+      - name: Build
+        env: { CGO_ENABLED: "0", GOOS: linux, GOARCH: amd64 }
+        run: |
+          mkdir -p dist
+          go build -trimpath -tags netgo,osusergo \
+            -ldflags "-s -w -buildid= -X github.com/rclone/rclone/melyqon/core.Version=${GITHUB_REF_NAME#v} -X github.com/rclone/rclone/melyqon/profile.PublicKey=${PROFILE_PUBKEY} -X github.com/rclone/rclone/melyqon/profile.URL=${PROFILE_URL}" \
+            -o dist/melyqon-core ./cmd/melyqon-core
+          ls -l dist; s=$(stat -c%s dist/melyqon-core); echo "engine size: $((s/1048576)) MB"
+          [ $((s/1048576)) -le $CORE_MAX_MB ] || { echo "::error::engine exceeds ${CORE_MAX_MB} MB budget"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with: { name: core-linux, path: dist/melyqon-core, if-no-files-found: error }
+
+  core-windows:
+    name: Engine (Windows)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod, cache: true }
+      - name: MinGW + WinFsp headers (needed for the drive-mount tag "cmount")
+        run: |
+          sudo apt-get update && sudo apt-get install -y mingw-w64
+          wget -q -O winfsp-src.zip https://github.com/winfsp/winfsp/archive/refs/tags/v2.1.zip
+          unzip -q winfsp-src.zip
+          echo "WINFSP_INC=$PWD/winfsp-2.1/inc/fuse" >> "$GITHUB_ENV"
+      - name: Build
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: "1"
+          CC: x86_64-w64-mingw32-gcc
+        run: |
+          mkdir -p dist
+          export CGO_CFLAGS="-I$WINFSP_INC" CGO_LDFLAGS="-static"
+          go build -trimpath -tags cmount \
+            -ldflags "-s -w -buildid= -H windowsgui -extldflags '-static -static-libgcc' -X github.com/rclone/rclone/melyqon/core.Version=${GITHUB_REF_NAME#v} -X github.com/rclone/rclone/melyqon/profile.PublicKey=${PROFILE_PUBKEY} -X github.com/rclone/rclone/melyqon/profile.URL=${PROFILE_URL}" \
+            -o dist/melyqon-core.exe ./cmd/melyqon-core
+          s=$(stat -c%s dist/melyqon-core.exe); echo "engine size: $((s/1048576)) MB"
+          [ $((s/1048576)) -le $CORE_MAX_MB ] || { echo "::error::engine exceeds ${CORE_MAX_MB} MB budget"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with: { name: core-windows, path: dist/melyqon-core.exe, if-no-files-found: error }
+
+  core-macos:
+    name: Engine (macOS universal)
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod, cache: true }
+      - name: Build arm64 + amd64 and merge
+        run: |
+          mkdir -p dist
+          LD="-s -w -buildid= -X github.com/rclone/rclone/melyqon/core.Version=${GITHUB_REF_NAME#v} -X github.com/rclone/rclone/melyqon/profile.PublicKey=${PROFILE_PUBKEY} -X github.com/rclone/rclone/melyqon/profile.URL=${PROFILE_URL}"
+          for a in arm64 amd64; do
+            CGO_ENABLED=0 GOOS=darwin GOARCH=$a go build -trimpath -ldflags "$LD" -o dist/core-$a ./cmd/melyqon-core
+          done
+          lipo -create -output dist/melyqon-core dist/core-arm64 dist/core-amd64
+          rm dist/core-arm64 dist/core-amd64
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with: { name: core-macos, path: dist/melyqon-core, if-no-files-found: error }
+
+  # ------------------------------------------------------------------ Android
+  android:
+    name: Android APK
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod, cache: true }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: subosito/flutter-action@v2
+        with: { channel: "${{ env.FLUTTER_CHANNEL }}", cache: true }
+      - name: Engine AAR (gomobile)
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          gomobile init
+          NDK=$(ls -d "$ANDROID_SDK_ROOT"/ndk/* | sort -V | tail -1)
+          export ANDROID_NDK_HOME="$NDK"
+          gomobile bind -target=android/arm64,android/arm -androidapi 26 -trimpath \
+            -ldflags "-s -w -buildid= -X github.com/rclone/rclone/melyqon/profile.PublicKey=${PROFILE_PUBKEY} -X github.com/rclone/rclone/melyqon/profile.URL=${PROFILE_URL}" \
+            -o app/packages/melyqon_core/android/libs/melyqon.aar ./melyqon/melyqonmobile
+          ls -l app/packages/melyqon_core/android/libs
+      - name: Prepare app
+        run: scripts/prepare_app.sh android
+      - name: Build APK
+        working-directory: app
+        run: |
+          flutter build apk --release --target-platform android-arm64,android-arm
+          cp build/app/outputs/flutter-apk/app-release.apk ../Melyqon-Cloud-Storage.apk
+      - uses: actions/upload-artifact@v4
+        with: { name: Melyqon-Cloud-Storage.apk, path: Melyqon-Cloud-Storage.apk, if-no-files-found: error }
+
+  # ------------------------------------------------------------------ Windows
+  windows:
+    name: Windows installer
+    needs: core-windows
+    runs-on: windows-latest
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with: { channel: "${{ env.FLUTTER_CHANNEL }}", cache: true }
+      - uses: actions/download-artifact@v4
+        with: { name: core-windows, path: dist }
+      - name: Prepare + build app
+        run: |
+          scripts/prepare_app.sh windows
+          cd app && flutter build windows --release
+      - name: Fetch WinFsp installer
+        run: |
+          url=$(curl -s https://api.github.com/repos/winfsp/winfsp/releases/latest | grep -o '"browser_download_url": *"[^"]*\.msi"' | head -1 | sed 's/.*"\(http[^"]*\)"/\1/')
+          echo "WinFsp: $url"; curl -L -o dist/winfsp.msi "$url"
+      - name: Build installer (Inno Setup)
+        run: |
+          choco install innosetup -y --no-progress
+          "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "app/installer/windows.iss"
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with: { name: Melyqon-Cloud-Storage.exe, path: dist/Melyqon-Cloud-Storage.exe, if-no-files-found: error }
+
+  # -------------------------------------------------------------------- macOS
+  macos:
+    name: macOS DMG
+    needs: core-macos
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with: { channel: "${{ env.FLUTTER_CHANNEL }}", cache: true }
+      - uses: actions/download-artifact@v4
+        with: { name: core-macos, path: dist }
+      - name: Prepare + build app
+        run: |
+          scripts/prepare_app.sh macos
+          cd app && flutter build macos --release
+      - name: Bundle engine, sign (ad-hoc), make DMG
+        run: |
+          APP="app/build/macos/Build/Products/Release/Melyqon Cloud Storage.app"
+          cp dist/melyqon-core "$APP/Contents/MacOS/melyqon-core"
+          chmod +x "$APP/Contents/MacOS/melyqon-core"
+          codesign --force --deep --sign - "$APP"
+          mkdir -p stage && cp -R "$APP" stage/ && ln -s /Applications stage/Applications
+          hdiutil create -volname "Melyqon Cloud Storage" -srcfolder stage -ov -format UDZO Melyqon-Cloud-Storage.dmg
+      - uses: actions/upload-artifact@v4
+        with: { name: Melyqon-Cloud-Storage.dmg, path: Melyqon-Cloud-Storage.dmg, if-no-files-found: error }
+
+  # -------------------------------------------------------------------- Linux
+  linux:
+    name: Linux AppImage
+    needs: core-linux
+    runs-on: ubuntu-22.04      # older glibc = runs on more distros
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with: { channel: "${{ env.FLUTTER_CHANNEL }}", cache: true }
+      - name: Build deps
+        run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev libsecret-1-dev libjsoncpp-dev libfuse2
+      - uses: actions/download-artifact@v4
+        with: { name: core-linux, path: dist }
+      - name: Prepare + build app
+        run: |
+          scripts/prepare_app.sh linux
+          cd app && flutter build linux --release
+      - name: Package AppImage
+        run: |
+          B=app/build/linux/x64/release/bundle
+          AD=AppDir; mkdir -p $AD/usr/bin $AD/usr/share/icons/hicolor/256x256/apps
+          cp -r $B/* $AD/usr/bin/
+          cp dist/melyqon-core $AD/usr/bin/melyqon-core && chmod +x $AD/usr/bin/melyqon-core
+          cp app/assets/icon/icon.png $AD/melyqon.png
+          cp app/assets/icon/icon.png $AD/usr/share/icons/hicolor/256x256/apps/melyqon.png
+          cat > $AD/melyqon.desktop <<'DESK'
+          [Desktop Entry]
+          Type=Application
+          Name=Melyqon Cloud Storage
+          Exec=cloudstorage
+          Icon=melyqon
+          Categories=Network;FileTransfer;
+          DESK
+          printf '#!/bin/sh\nHERE="$(dirname "$(readlink -f "$0")")"\nexec "$HERE/usr/bin/cloudstorage" "$@"\n' > $AD/AppRun
+          chmod +x $AD/AppRun
+          wget -q -O appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          ARCH=x86_64 ./appimagetool --appimage-extract-and-run $AD Melyqon-Cloud-Storage.AppImage
+      - uses: actions/upload-artifact@v4
+        with: { name: Melyqon-Cloud-Storage.AppImage, path: Melyqon-Cloud-Storage.AppImage, if-no-files-found: error }
+
+  # --------------------------------------------------------------------- iOS
+  ios:
+    name: iOS IPA (unsigned)
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod, cache: true }
+      - uses: subosito/flutter-action@v2
+        with: { channel: "${{ env.FLUTTER_CHANNEL }}", cache: true }
+      - name: Engine xcframework (gomobile)
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          gomobile init
+          gomobile bind -target=ios/arm64 -trimpath \
+            -ldflags "-s -w -X github.com/rclone/rclone/melyqon/profile.PublicKey=${PROFILE_PUBKEY} -X github.com/rclone/rclone/melyqon/profile.URL=${PROFILE_URL}" \
+            -o app/packages/melyqon_core/ios/Frameworks/Melyqonmobile.xcframework ./melyqon/melyqonmobile
+      - name: Prepare + build (no code signing)
+        run: |
+          scripts/prepare_app.sh ios
+          cd app && flutter build ios --release --no-codesign
+      - name: Package IPA
+        run: |
+          mkdir -p Payload && cp -R app/build/ios/iphoneos/Runner.app Payload/
+          zip -qry Melyqon-Cloud-Storage.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with: { name: Melyqon-Cloud-Storage.ipa, path: Melyqon-Cloud-Storage.ipa, if-no-files-found: error }
+
+  # ----------------------------------------------------------------- release
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [android, windows, macos, linux, ios]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: out, merge-multiple: false }
+      - run: |
+          mkdir -p files
+          find out -type f \( -name 'Melyqon-Cloud-Storage.*' \) -exec cp {} files/ \;
+          cd files && sha256sum * > SHA256SUMS.txt && ls -l
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: files/*
+          generate_release_notes: true

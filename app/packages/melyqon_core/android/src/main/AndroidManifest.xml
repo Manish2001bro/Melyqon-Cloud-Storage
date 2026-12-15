@@ -1,0 +1,17 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:networkSecurityConfig="@xml/melyqon_network_security">
+        <!-- Shows Melyqon Cloud Storage in the system Files app and every
+             app's file picker (Android's replacement for a mounted drive). -->
+        <provider
+            android:name="com.melyqon.cloudstorage.core.MelyqonDocumentsProvider"
+            android:authority="com.melyqon.cloudstorage.documents"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
+    </application>
+</manifest>

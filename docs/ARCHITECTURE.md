@@ -1,0 +1,76 @@
+# Architecture and decisions
+
+## Stack
+
+| Layer | Choice | Why |
+|---|---|---|
+| Engine | Go: rclone-extra trimmed to `terabox` + `crypt` + `local` + VFS | Reuses the working TeraBox driver, chunked upload, crypt and the VFS/mount stack instead of rewriting them. One language for desktop and mobile (gomobile). |
+| UI | Flutter (Dart), one codebase | The only mainstream toolkit that builds APK, IPA, exe, dmg and AppImage from one tree, with first-class native cookie access in mobile web views. |
+| Desktop link | Engine runs as a sidecar process, loopback HTTP + per-launch random token | Crash isolation, no CGO in the UI process, drive mounts die with the engine. |
+| Mobile link | Engine compiled with gomobile and run in-process; same loopback API | The UI has exactly one client implementation. |
+| Mounts | Windows `cmount` (WinFsp), macOS `nfsmount`, Linux FUSE | macOS needs no kernel extension / macFUSE. Windows installer bundles WinFsp. |
+| Mobile "drive" | Android: `DocumentsProvider` (appears in Files app/pickers). iOS: in-app browser + streaming | Neither OS allows user-space FUSE. iOS needs a File Provider extension for Files-app integration; it is a separate signed extension target and is listed as roadmap, not faked. |
+
+## Problems and solutions
+
+1. **Bloat / RAM.** `backend/all/all.go` imports 3 backends instead of 70+ (they
+   all register in `init`). Measured on this tree: Linux engine 18.9 MB,
+   Windows engine with the mount driver 19.2 MB (stripped, `-trimpath`);
+   the engine without the mount stack is 17.1 MB. Memory: `GOMEMLIMIT`-style soft limit
+   (192 MB desktop, 96 MB mobile), `GOGC=50`, 4 transfers, 8 MB buffers.
+   **The 15 MB goal was not reached**; the remainder is rclone's core
+   (`fs`, `operations`, rc server, prometheus, cobra via `mountlib`). Next
+   trims, in order of payoff: drop `peterh/liner` (~2 MB of unicode tables),
+   stub `fs/accounting` prometheus (~1 MB), decouple `mountlib` from `cmd`.
+   CI fails the build above `CORE_MAX_MB`.
+2. **No manual tokens.** Desktop: a dedicated browser window (Edge/Chrome/
+   Chromium/Brave in `--app` mode, throw-away profile) lets the user sign in
+   on TeraBox's own page; the engine reads the HttpOnly `ndus` cookie over the
+   browser's loopback DevTools socket, closes the window, deletes the profile.
+   Mobile: in-app web view, cookie read from the native cookie manager.
+   Storage: OS secure store (Keychain / Keystore-backed prefs / DPAPI /
+   libsecret). The engine keeps remotes in memory only and never writes the
+   cookie to disk. Refresh: the backend now adopts any re-issued `ndus` from
+   response headers (rolling session) and notifies the app, which persists it;
+   if TeraBox still rejects it, mobile re-reads the web view cookie jar in a
+   hidden web view, desktop shows a one-click sign-in.
+3. **Zero-config encryption.** rclone `crypt` (standard filename encryption,
+   directory names encrypted, base32 names because TeraBox is case-insensitive,
+   XSalsa20-Poly1305 contents). Keys come from a random 256-bit DEK:
+   `Argon2id(master password)` wraps it, a 160-bit recovery key wraps it again,
+   both blobs live in `Melyqon-System/vault.json` on the account so a new
+   device needs only login + password. Changing the password re-wraps the DEK;
+   no data is re-encrypted. **Deviation from the brief:** the vault secret is a
+   password (10+ chars), not a short PIN, because the vault file is readable by
+   anyone with the account and a PIN falls to offline brute force in minutes.
+   Convenience unlock is "remember this device" (DEK in the OS secure store).
+4. **Disk bloat / streaming.** Mount: VFS `writes` mode by default (reads
+   stream through RAM; disk only for files being written, evicted ~10 min after
+   upload), `vfs-cache-min-free-space` 2 GB, cache cap configurable; optional
+   `full` mode for fast re-reads with a hard size cap. 16-128 MB adaptive read
+   chunks and 64 MB read-ahead. In-app preview uses `/stream`, a Range-capable
+   decrypting endpoint with cache off: seek anywhere, nothing touches disk.
+   Android provider reads via Range and deletes its temp file after upload.
+5. **iOS.** No FUSE: in-app browser, streaming playback, uploads from the share
+   sheet/picker. Unsigned IPA from CI (sideload) - App Store/TestFlight needs
+   a paid Apple Developer account and a signing step.
+6. **Endpoint breakage.** `profile.json` (domain, user agent, app id, channel,
+   client type, jsToken markers, API path overrides, extra headers, login URL,
+   notice) is Ed25519-signed in CI and served from GitHub Pages. The app
+   fetches it on start, verifies against the baked-in public key, rejects
+   unsigned/tampered/downgraded files, caches the last good one, falls back to
+   the built-in default. Anything *structural* (new request flow) still needs
+   a release.
+
+## Security notes
+
+* Engine API: loopback only, 256-bit random bearer token per launch, Host-header
+  check against DNS rebinding, method allow-list (no `config/*`, no
+  `core/command`), and `fs` parameters restricted to the vault or local paths
+  so the raw (unencrypted) remote and connection strings are unreachable.
+* The sign-in window is a real browser: Melyqon never sees the password.
+* Zero-knowledge scope: contents and names are encrypted; sizes, timestamps,
+  folder depth and file counts are visible to TeraBox.
+* TeraBox's undocumented web API is used. This can break or be rate-limited,
+  may violate TeraBox's terms, and gives no SLA. Do not market it as a
+  guaranteed storage service.

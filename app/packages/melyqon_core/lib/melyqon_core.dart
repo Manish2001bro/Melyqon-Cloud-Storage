@@ -1,0 +1,1 @@
+library melyqon_core;

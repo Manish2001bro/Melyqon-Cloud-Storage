@@ -1,0 +1,10 @@
+name: Leviia
+description: Leviia Object Storage
+region: {}
+endpoint:
+  s3.eu-west.leviia.com: Lyon, France
+  s3.eu-south.leviia.com: Marseille, France
+acl: {}
+bucket_acl: true
+quirks:
+  use_already_exists: true

@@ -1,0 +1,33 @@
+# Signs remote-config/profile.json and publishes it on GitHub Pages (free).
+# Apps fetch <pages-url>/profile.json + profile.json.sig, verify the Ed25519
+# signature with the public key baked into the build, and apply it. This lets
+# you patch TeraBox header/endpoint changes WITHOUT shipping an app update.
+name: Publish remote profile
+on:
+  push:
+    branches: [main, master]
+    paths: ["remote-config/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment: { name: github-pages, url: "${{ steps.deploy.outputs.page_url }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - name: Validate + sign
+        env: { MELYQON_PROFILE_SIGNING_KEY: "${{ secrets.MELYQON_PROFILE_SIGNING_KEY }}" }
+        run: |
+          python3 -c "import json;p=json.load(open('remote-config/profile.json'));assert p['version']>0 and p['domain'].startswith('https://')"
+          mkdir -p site && cp remote-config/profile.json site/profile.json
+          go run ./tools/profilesign sign site/profile.json
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: site }
+      - id: deploy
+        uses: actions/deploy-pages@v4

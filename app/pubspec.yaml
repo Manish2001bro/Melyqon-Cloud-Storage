@@ -1,0 +1,47 @@
+name: cloudstorage
+description: Melyqon Cloud Storage - private, encrypted cloud drive.
+publish_to: none
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.5.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  http: ^1.2.2
+  path: ^1.9.0
+  path_provider: ^2.1.5
+  shared_preferences: ^2.3.4
+  flutter_secure_storage: ^9.2.4
+  file_picker: ^8.1.7
+  url_launcher: ^6.3.1
+  video_player: ^2.9.2
+  share_plus: ^10.1.4
+  flutter_inappwebview: ^6.1.5   # mobile sign-in only (cookie manager)
+  melyqon_core:
+    path: packages/melyqon_core   # native glue: starts the Go engine on Android/iOS
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+  flutter_launcher_icons: ^0.14.3
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/icon/icon.png
+
+flutter_launcher_icons:
+  image_path: assets/icon/icon.png
+  android: true
+  ios: true
+  remove_alpha_ios: true
+  windows:
+    generate: true
+    image_path: assets/icon/icon.png
+    icon_size: 256
+  macos:
+    generate: true
+    image_path: assets/icon/icon.png

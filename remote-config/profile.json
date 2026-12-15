@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "issued_at": "2026-12-15T00:00:00Z",
+  "domain": "https://www.terabox.com",
+  "login_url": "https://www.terabox.com/login",
+  "user_agent": "terabox;1.42.2.150;PC;PC-Windows;10.0.22631;WindowsTeraBox",
+  "app_id": "250528",
+  "channel": "dubox",
+  "client_type": "0",
+  "js_token_start": "`function%20fn%28a%29%7Bwindow.jsToken%20%3D%20a%7D%3Bfn%28%22",
+  "js_token_end": "%22%29`",
+  "paths": {},
+  "extra_headers": {},
+  "min_app_version": "1.0.0",
+  "notice": ""
+}
