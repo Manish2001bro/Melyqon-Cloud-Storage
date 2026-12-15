@@ -123,22 +123,26 @@ jobs:
         with: { fetch-depth: 0 }
       - uses: actions/setup-go@v5
         with: { go-version-file: go.mod, cache: true }
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: "17" }
       - uses: subosito/flutter-action@v2
         with: { channel: "${{ env.FLUTTER_CHANNEL }}", cache: true }
       - name: Engine AAR (gomobile)
         run: |
+          set -euxo pipefail
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)}"
+          echo "NDK: $ANDROID_NDK_HOME"
           go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
           gomobile init
-          NDK=$(ls -d "$ANDROID_SDK_ROOT"/ndk/* | sort -V | tail -1)
-          export ANDROID_NDK_HOME="$NDK"
-          gomobile bind -target=android/arm64,android/arm -androidapi 26 -trimpath \
+          go mod download golang.org/x/mobile
+          mkdir -p app/packages/melyqon_core/android/libs
+          gomobile bind -v -target=android/arm64,android/arm -androidapi 26 -trimpath \
             -ldflags "-s -w -buildid= -X github.com/rclone/rclone/melyqon/profile.PublicKey=${PROFILE_PUBKEY} -X github.com/rclone/rclone/melyqon/profile.URL=${PROFILE_URL}" \
             -o app/packages/melyqon_core/android/libs/melyqon.aar ./melyqon/melyqonmobile
           ls -l app/packages/melyqon_core/android/libs
       - name: Prepare app
-        run: scripts/prepare_app.sh android
+        run: bash scripts/prepare_app.sh android
       - name: Build APK
         working-directory: app
         run: |
@@ -161,7 +165,7 @@ jobs:
         with: { name: core-windows, path: dist }
       - name: Prepare + build app
         run: |
-          scripts/prepare_app.sh windows
+          bash scripts/prepare_app.sh windows
           cd app && flutter build windows --release
       - name: Fetch WinFsp installer
         run: |
@@ -188,7 +192,7 @@ jobs:
         with: { name: core-macos, path: dist }
       - name: Prepare + build app
         run: |
-          scripts/prepare_app.sh macos
+          bash scripts/prepare_app.sh macos
           cd app && flutter build macos --release
       - name: Bundle engine, sign (ad-hoc), make DMG
         run: |
@@ -216,7 +220,7 @@ jobs:
         with: { name: core-linux, path: dist }
       - name: Prepare + build app
         run: |
-          scripts/prepare_app.sh linux
+          bash scripts/prepare_app.sh linux
           cd app && flutter build linux --release
       - name: Package AppImage
         run: |
@@ -256,14 +260,17 @@ jobs:
         with: { channel: "${{ env.FLUTTER_CHANNEL }}", cache: true }
       - name: Engine xcframework (gomobile)
         run: |
+          set -euxo pipefail
           go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
           gomobile init
-          gomobile bind -target=ios/arm64 -trimpath \
+          go mod download golang.org/x/mobile
+          gomobile bind -v -target=ios/arm64 -trimpath \
             -ldflags "-s -w -X github.com/rclone/rclone/melyqon/profile.PublicKey=${PROFILE_PUBKEY} -X github.com/rclone/rclone/melyqon/profile.URL=${PROFILE_URL}" \
             -o app/packages/melyqon_core/ios/Frameworks/Melyqonmobile.xcframework ./melyqon/melyqonmobile
       - name: Prepare + build (no code signing)
         run: |
-          scripts/prepare_app.sh ios
+          bash scripts/prepare_app.sh ios
           cd app && flutter build ios --release --no-codesign
       - name: Package IPA
         run: |

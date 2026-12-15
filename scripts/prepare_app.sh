@@ -10,7 +10,9 @@ APP_NAME="Melyqon Cloud Storage"
 flutter create --platforms="$PLATFORM" --org com.melyqon --project-name cloudstorage \
   --description "Melyqon Cloud Storage" . >/dev/null
 flutter pub get
-dart run flutter_launcher_icons
+if [ -f "tool/icons_$PLATFORM.yaml" ]; then
+  dart run flutter_launcher_icons -f "tool/icons_$PLATFORM.yaml"
+fi
 
 case "$PLATFORM" in
 android)
