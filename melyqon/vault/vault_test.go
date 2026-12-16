@@ -72,3 +72,17 @@ func TestCryptKeysDeterministicAndDistinct(t *testing.T) {
 		t.Fatal("derivation wrong")
 	}
 }
+
+func TestSealOpenLabels(t *testing.T) {
+	dek := bytes.Repeat([]byte{9}, 32)
+	blob := Seal(dek, "catalog", []byte("hello"))
+	if p, err := Open(dek, "catalog", blob); err != nil || string(p) != "hello" {
+		t.Fatalf("roundtrip failed: %v", err)
+	}
+	if _, err := Open(dek, "other", blob); err == nil {
+		t.Fatal("label separation broken")
+	}
+	if _, err := Open(bytes.Repeat([]byte{8}, 32), "catalog", blob); err == nil {
+		t.Fatal("wrong DEK accepted")
+	}
+}

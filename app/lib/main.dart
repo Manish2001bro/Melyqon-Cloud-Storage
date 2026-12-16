@@ -39,6 +39,11 @@ class _MelyqonAppState extends State<MelyqonApp> with WidgetsBindingObserver {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState lifecycle) {
+    if (lifecycle == AppLifecycleState.resumed) state.onResume();
+  }
+
+  @override
   Future<AppExitResponse> didRequestAppExit() async {
     await state.shutdown(); // unmounts the drive and stops the engine
     return AppExitResponse.exit;

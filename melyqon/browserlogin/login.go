@@ -82,34 +82,76 @@ type cdpCookie struct {
 	Domain string `json:"domain"`
 }
 
-// Login opens loginURL and blocks until a session cookie ("ndus") exists, the
-// window is closed, or ctx ends.
-func Login(ctx context.Context, loginURL string) (*Result, error) {
+// Login opens loginURL in a small window and blocks until a session cookie
+// ("ndus") exists, the window is closed, or ctx ends.
+//
+// profileDir keeps the browser profile between runs. That is what makes later
+// silent refreshes possible (and a re-login instant if the profile is still
+// signed in). Pass "" for a throw-away profile that is deleted afterwards.
+func Login(ctx context.Context, loginURL, profileDir string) (*Result, error) {
+	if err := checkHTTPS(loginURL); err != nil {
+		return nil, err
+	}
+	return run(ctx, profileDir, 0, "--window-size=520,760", "--app="+loginURL)
+}
+
+// Refresh re-reads the session in the background with an invisible browser
+// that reuses the profile saved by Login. Visiting TeraBox lets the site
+// re-issue the cookie; no window appears and the user is not involved. It
+// fails (and the app falls back to Login) if the profile was never signed in
+// or TeraBox really ended the session.
+func Refresh(ctx context.Context, pageURL, profileDir string) (*Result, error) {
+	if profileDir == "" {
+		return nil, errors.New("browserlogin: no saved profile")
+	}
+	if _, err := os.Stat(profileDir); err != nil {
+		return nil, errors.New("browserlogin: no saved profile")
+	}
+	if err := checkHTTPS(pageURL); err != nil {
+		return nil, err
+	}
+	rctx, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	return run(rctx, profileDir, 4*time.Second, "--headless=new", "--disable-gpu", "--mute-audio", pageURL)
+}
+
+func checkHTTPS(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" {
+		return errors.New("browserlogin: URL must be https")
+	}
+	return nil
+}
+
+// run starts the browser and waits for a session cookie. minWait delays the
+// answer so a headless page load can finish and rotate the cookie first.
+func run(ctx context.Context, profileDir string, minWait time.Duration, extra ...string) (*Result, error) {
 	exe, err := FindBrowser()
 	if err != nil {
 		return nil, err
 	}
-	u, err := url.Parse(loginURL)
-	if err != nil || u.Scheme != "https" {
-		return nil, errors.New("browserlogin: login URL must be https")
-	}
-
-	profileDir, err := os.MkdirTemp("", "melyqon-login-*")
-	if err != nil {
+	dir := profileDir
+	if dir == "" {
+		dir, err = os.MkdirTemp("", "melyqon-login-*")
+		if err != nil {
+			return nil, err
+		}
+		defer removeAllRetry(dir)
+	} else if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	defer removeAllRetry(profileDir)
+	// A stale port file from a previous run would point at a dead browser.
+	_ = os.Remove(filepath.Join(dir, "DevToolsActivePort"))
 
-	cmd := exec.CommandContext(ctx, exe,
-		"--user-data-dir="+profileDir,
+	args := append([]string{
+		"--user-data-dir=" + dir,
 		"--remote-debugging-port=0",
 		"--no-first-run",
 		"--no-default-browser-check",
 		"--disable-extensions",
 		"--disable-sync",
-		"--window-size=520,760",
-		"--app="+loginURL,
-	)
+	}, extra...)
+	cmd := exec.CommandContext(ctx, exe, args...)
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
@@ -122,7 +164,7 @@ func Login(ctx context.Context, loginURL string) (*Result, error) {
 		<-exited
 	}()
 
-	wsURL, err := waitDevToolsURL(ctx, profileDir, exited)
+	wsURL, err := waitDevToolsURL(ctx, dir, exited)
 	if err != nil {
 		return nil, err
 	}
@@ -161,6 +203,7 @@ func Login(ctx context.Context, loginURL string) (*Result, error) {
 		}
 	}
 
+	started := time.Now()
 	tick := time.NewTicker(1500 * time.Millisecond)
 	defer tick.Stop()
 	for {
@@ -170,6 +213,9 @@ func Login(ctx context.Context, loginURL string) (*Result, error) {
 		case <-exited:
 			return nil, ErrClosed
 		case <-tick.C:
+		}
+		if time.Since(started) < minWait {
+			continue
 		}
 		res, err := call("Storage.getCookies")
 		if err != nil {

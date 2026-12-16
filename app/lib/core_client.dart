@@ -88,6 +88,10 @@ class CoreClient {
     return j;
   }
 
+  /// Authenticated URL of an encrypted thumbnail (decrypted by the engine).
+  String thumbUrl(String id) =>
+      Uri.http(_addr, '/thumb', {'id': id, 't': _token}).toString();
+
   /// Authenticated URL that streams the decrypted file with Range support.
   String streamUrl(String vaultPath, {bool download = false}) =>
       Uri.http(_addr, '/stream', {

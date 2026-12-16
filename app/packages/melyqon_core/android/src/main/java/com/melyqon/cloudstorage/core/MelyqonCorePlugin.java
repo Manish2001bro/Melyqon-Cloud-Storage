@@ -1,7 +1,11 @@
 package com.melyqon.cloudstorage.core;
 
+import android.graphics.Bitmap;
+import android.media.MediaMetadataRetriever;
 import android.os.Handler;
 import android.os.Looper;
+
+import java.io.ByteArrayOutputStream;
 
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
 import io.flutter.plugin.common.MethodCall;
@@ -37,6 +41,36 @@ public class MelyqonCorePlugin implements FlutterPlugin, MethodChannel.MethodCal
                     final String m = String.valueOf(e.getMessage());
                     ui.post(() -> result.error("core", m, null));
                 }
+            }).start();
+        } else if ("videoThumb".equals(call.method)) {
+            final String path = call.argument("path");
+            Integer mw = call.argument("maxWidth");
+            final int maxW = mw == null ? 320 : mw;
+            new Thread(() -> {
+                MediaMetadataRetriever r = new MediaMetadataRetriever();
+                byte[] out = null;
+                try {
+                    r.setDataSource(path);
+                    Bitmap b = r.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                    if (b == null) b = r.getFrameAtTime();
+                    if (b != null) {
+                        if (b.getWidth() > maxW) {
+                            int h = Math.max(1, b.getHeight() * maxW / b.getWidth());
+                            b = Bitmap.createScaledBitmap(b, maxW, h, true);
+                        }
+                        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                        b.compress(Bitmap.CompressFormat.JPEG, 70, bos);
+                        out = bos.toByteArray();
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    try {
+                        r.release();
+                    } catch (Exception ignored) {
+                    }
+                }
+                final byte[] res = out;
+                ui.post(() -> result.success(res));
             }).start();
         } else if ("stop".equals(call.method)) {
             Melyqonmobile.stop();

@@ -97,6 +97,7 @@ func Serve(addr string) (*Server, error) {
 	mux.HandleFunc("/rpc/", s.handleRPC)
 	mux.HandleFunc("/stream", s.handleStream)
 	mux.HandleFunc("/upload", s.handleUpload)
+	mux.HandleFunc("/thumb", s.handleThumb)
 	s.srv = &http.Server{
 		Handler:           s.guard(mux),
 		ReadHeaderTimeout: 10 * time.Second,

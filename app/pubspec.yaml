@@ -10,6 +10,7 @@ dependencies:
   flutter:
     sdk: flutter
   http: ^1.2.2
+  image: ^4.5.4                  # pure-Dart JPEG encoder for thumbnails
   path: ^1.9.0
   path_provider: ^2.1.5
   shared_preferences: ^2.3.4

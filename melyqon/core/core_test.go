@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rclone/rclone/fs/config"
 
@@ -164,5 +166,173 @@ func TestVaultEncryptStreamEndToEnd(t *testing.T) {
 	r3.Host = "evil.example.com:80"
 	if resp, _ := http.DefaultClient.Do(r3); resp.StatusCode != http.StatusForbidden {
 		t.Fatal("DNS-rebinding host accepted")
+	}
+}
+
+func TestUploadDedupLibraryThumbs(t *testing.T) {
+	tmp := t.TempDir()
+	wd, _ := os.Getwd()
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(wd) }()
+	e.mu.Lock()
+	e.dataDir = filepath.Join(tmp, "data")
+	e.cookie, e.session = "test", SessionOK
+	e.mu.Unlock()
+	if err := os.MkdirAll(e.dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	config.FileSetValue(rawRemote, "type", "local")
+	registerRC()
+	srv, err := Serve("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+	base := "http://" + srv.Addr
+	rpc := func(method string, body any) map[string]any {
+		b, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPost, base+"/rpc/"+method, bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+srv.Token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return out
+	}
+	get := func(u string) (int, []byte) {
+		resp, err := http.Get(base + u + "&t=" + srv.Token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, b
+	}
+
+	if out := rpc("melyqon/vault/create", map[string]any{"password": "a long master password"}); out["ok"] != true {
+		t.Fatalf("create: %v", out)
+	}
+
+	src := filepath.Join(tmp, "src")
+	_ = os.MkdirAll(src, 0o755)
+	content := bytes.Repeat([]byte("melyqon-dedup-"), 20000) // 280 KB
+	other := bytes.Repeat([]byte("different-data"), 20000)   // same size, other content
+	for name, data := range map[string][]byte{"a.bin": content, "b.bin": content, "c.bin": other, "pic.jpg": []byte("not-really-a-jpeg")} {
+		if err := os.WriteFile(filepath.Join(src, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(name, dst string) map[string]any {
+		out := rpc("melyqon/upload/check", map[string]any{"files": []any{map[string]any{"src": filepath.Join(src, name), "dst": dst}}})
+		return out["results"].([]any)[0].(map[string]any)
+	}
+	upload := func(name, dst string) string {
+		out := rpc("melyqon/upload/start", map[string]any{"src": filepath.Join(src, name), "dst": dst})
+		if out["ok"] != true {
+			t.Fatalf("start: %v", out)
+		}
+		id := out["id"].(string)
+		for i := 0; i < 200; i++ {
+			st := rpc("melyqon/upload/status", map[string]any{})
+			for _, j := range st["jobs"].([]any) {
+				m := j.(map[string]any)
+				if m["id"] == id && m["state"] == "done" {
+					return m["hash"].(string)
+				}
+				if m["id"] == id && m["state"] == "failed" {
+					t.Fatalf("upload failed: %v", m["error"])
+				}
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		t.Fatal("upload timed out")
+		return ""
+	}
+
+	if r := check("a.bin", "Docs/a.bin"); r["status"] != "new" {
+		t.Fatalf("fresh file should be new: %v", r)
+	}
+	hash := upload("a.bin", "Docs/a.bin")
+	if len(hash) != 64 {
+		t.Fatalf("bad hash %q", hash)
+	}
+	if r := check("a.bin", "Docs/a.bin"); r["status"] != "exists" {
+		t.Fatalf("same path+size should be exists: %v", r)
+	}
+	if r := check("b.bin", "Other/renamed.bin"); r["status"] != "duplicate" || r["existing"] != "Docs/a.bin" {
+		t.Fatalf("renamed copy should be duplicate of Docs/a.bin: %v", r)
+	}
+	if r := check("c.bin", "Other/c.bin"); r["status"] != "new" {
+		t.Fatalf("same size, different content must be new: %v", r)
+	}
+	upload("pic.jpg", "Photos/pic.jpg")
+
+	// library: flat, categorised, system folder hidden
+	lib := rpc("melyqon/library/list", map[string]any{"force": true})
+	cats := map[string]float64{}
+	for _, it := range lib["items"].([]any) {
+		m := it.(map[string]any)
+		cats[m["p"].(string)] = m["c"].(float64)
+		if strings.HasPrefix(m["p"].(string), ".melyqon") || strings.HasPrefix(m["p"].(string), "Melyqon-System") {
+			t.Fatalf("system file leaked into library: %v", m["p"])
+		}
+	}
+	if cats["Photos/pic.jpg"] != catPhoto || cats["Docs/a.bin"] != catOther || len(cats) != 2 {
+		t.Fatalf("library wrong: %v", cats)
+	}
+
+	// thumbnail: stored encrypted, served back, survives cache loss
+	id := hash[:32]
+	jpeg := []byte("\xff\xd8\xff\xe0tiny-jpeg-bytes")
+	if out := rpc("melyqon/thumb/put", map[string]any{"id": id, "data": base64.StdEncoding.EncodeToString(jpeg)}); out["ok"] != true {
+		t.Fatalf("thumb put: %v", out)
+	}
+	if code, b := get("/thumb?id=" + id); code != 200 || !bytes.Equal(b, jpeg) {
+		t.Fatalf("thumb get: %d %q", code, b)
+	}
+	_ = os.Remove(thumbCachePath(id)) // force a decrypting fetch from the vault
+	if code, b := get("/thumb?id=" + id); code != 200 || !bytes.Equal(b, jpeg) {
+		t.Fatalf("thumb refetch: %d %q", code, b)
+	}
+	_ = filepath.Walk(filepath.Join(tmp, "Melyqon"), func(p string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			if b, _ := os.ReadFile(p); bytes.Contains(b, []byte("tiny-jpeg-bytes")) {
+				t.Errorf("plaintext thumbnail leaked in %s", p)
+			}
+		}
+		return nil
+	})
+	lib = rpc("melyqon/library/list", map[string]any{"force": true})
+	found := false
+	for _, it := range lib["items"].([]any) {
+		if m := it.(map[string]any); m["p"] == "Docs/a.bin" && m["th"] == id {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("library does not report the thumbnail id")
+	}
+
+	// catalog survives lock/unlock (sealed on disk)
+	rpc("melyqon/vault/lock", map[string]any{})
+	if out := rpc("melyqon/vault/unlock", map[string]any{"password": "a long master password"}); out["ok"] != true {
+		t.Fatalf("unlock: %v", out)
+	}
+	if r := check("b.bin", "Other/renamed.bin"); r["status"] != "duplicate" {
+		t.Fatalf("catalog lost across lock/unlock: %v", r)
+	}
+	if _, err := os.Stat(thumbCachePath(id)); err == nil {
+		t.Fatal("decrypted thumbnail cache must be wiped on lock")
+	}
+
+	// deleting forgets the file and its thumbnail
+	rpc("melyqon/catalog/forget", map[string]any{"path": "Docs/a.bin"})
+	if code, _ := get("/thumb?id=" + id); code != http.StatusNotFound {
+		t.Fatalf("thumbnail should be gone after forget: %d", code)
 	}
 }

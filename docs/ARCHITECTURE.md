@@ -74,3 +74,43 @@
 * TeraBox's undocumented web API is used. This can break or be rate-limited,
   may violate TeraBox's terms, and gives no SLA. Do not market it as a
   guaranteed storage service.
+
+## v1.1: categories, duplicates, previews, silent refresh
+
+**Why on-device.** File names are encrypted for the server, so categories,
+search, duplicate detection and previews cannot be done server-side. They run
+on the device, after decryption, which is also what keeps them zero-knowledge.
+
+1. **Categories + search.** `melyqon/library/list` returns one flat, decrypted
+   listing of the drive (path, size, time, category by extension). The app
+   builds the All / Photos / Videos / Documents / Audio tabs and filename
+   search from it with no extra network traffic. System folders are hidden.
+2. **Duplicate check before upload.** `melyqon/upload/check` is cheap-first:
+   same path + size = "already there" (instant); otherwise, only if some stored
+   file has the *same size*, the local file is SHA-256 hashed and compared with
+   the catalog (so renamed copies are caught); otherwise "new" with no hashing.
+   `melyqon/upload/start` then streams the file into the vault while hashing it
+   in the same pass (no second read). The catalog (hash, size, path, preview
+   flag) is sealed with a key derived from the vault key, kept on the device
+   and mirrored to `Melyqon-System/catalog.mqc` so other devices benefit.
+3. **Previews without downloading originals.** After an upload the device
+   makes a ~320 px JPEG (10-20 KB; Flutter's native downscaling decoder for
+   photos, MediaMetadataRetriever / AVAssetImageGenerator for videos) and stores
+   it in the vault as `.melyqon/t/<id>.jpg`, so rclone crypt encrypts its name
+   and contents with the user's key. The app reads it through `/thumb`, which
+   keeps a bounded (150 MB, LRU) cache on the device that is wiped when the
+   vault locks. Grid images decode at 300 px for smooth scrolling and low RAM.
+   Files uploaded before this version, or by other clients, show an icon until
+   re-uploaded (generating their previews would require downloading them).
+4. **Silent session refresh.** Recovery runs before any prompt: at start-up when
+   the stored cookie is stale, the moment the engine reports expiry (poll every
+   4 s plus immediately after a failed request), and proactively on app resume
+   if the session is older than 12 h. Mobile re-reads the web view's persistent
+   cookie jar in a hidden web view. Desktop keeps the sign-in browser's profile
+   and re-reads cookies with an invisible browser. Only if that fails does the
+   user see "sign in again", and on mobile that tap is instant because the web
+   view session is still alive.
+
+Limits: previews for desktop videos are not generated (no portable frame
+extractor); desktop silent refresh needs the Chromium-family browser used for
+sign-in; the library index lives in memory (fine to ~100k files).

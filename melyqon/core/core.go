@@ -179,6 +179,8 @@ func activateVault(dek []byte) {
 	config.FileSetValue(vaultRemote, "password", obscure.MustObscure(pw))
 	config.FileSetValue(vaultRemote, "password2", obscure.MustObscure(salt))
 	cache.ClearConfig(vaultRemote)
+	openCatalog(dek)
+	invalidateLibrary()
 
 	e.mu.Lock()
 	e.dek = append([]byte(nil), dek...)
@@ -191,6 +193,9 @@ func activateVault(dek []byte) {
 }
 
 func lockVault() {
+	closeCatalog()
+	clearThumbCache() // decrypted previews never outlive an unlocked session
+	invalidateLibrary()
 	e.mu.Lock()
 	for i := range e.dek {
 		e.dek[i] = 0

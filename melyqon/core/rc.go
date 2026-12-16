@@ -6,6 +6,9 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/rclone/rclone/fs"
@@ -44,11 +47,20 @@ func registerRC() {
 	add("session/export", "Return the current (possibly rolled) cookie", rcSessionExport)
 	add("session/clear", "Forget the session", rcSessionClear)
 	add("session/browserLogin", "Desktop: sign in via a browser window", rcBrowserLogin)
+	add("session/silentRefresh", "Desktop: refresh the session with an invisible browser", rcSessionSilentRefresh)
 	add("vault/status", "Does an encrypted vault exist on this account?", rcVaultStatus)
 	add("vault/create", "Create the vault", rcVaultCreate)
 	add("vault/unlock", "Unlock with password, recovery key or device key", rcVaultUnlock)
 	add("vault/lock", "Lock the vault", rcVaultLock)
 	add("vault/changePassword", "Change the master password", rcVaultChangePassword)
+	add("upload/check", "Detect files that are already in the vault", rcUploadCheck)
+	add("upload/start", "Upload one file (streams + hashes in a single pass)", rcUploadStart)
+	add("upload/status", "Upload progress", rcUploadStatus)
+	add("upload/cancel", "Cancel an upload", rcUploadCancel)
+	add("library/list", "Flat decrypted listing of the whole vault", rcLibraryList)
+	add("catalog/move", "Record a rename", rcCatalogMove)
+	add("catalog/forget", "Record a delete", rcCatalogForget)
+	add("thumb/put", "Store an encrypted thumbnail", rcThumbPut)
 	add("mount/start", "Mount the vault as a drive (desktop)", rcMountStart)
 	add("mount/stop", "Unmount", rcMountStop)
 }
@@ -117,13 +129,14 @@ func rcSessionClear(ctx context.Context, in rc.Params) (rc.Params, error) {
 	e.mu.Lock()
 	e.cookie, e.session, e.vaultSt = "", SessionNone, VaultUnknown
 	e.mu.Unlock()
+	_ = os.RemoveAll(browserProfileDir()) // signing out also forgets the browser session
 	return ok(), nil
 }
 
 func rcBrowserLogin(ctx context.Context, in rc.Params) (rc.Params, error) {
 	lctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	res, err := browserlogin.Login(lctx, profile.Get().LoginURL)
+	res, err := browserlogin.Login(lctx, profile.Get().LoginURL, browserProfileDir())
 	switch {
 	case errors.Is(err, browserlogin.ErrNoBrowser):
 		return fail("no_browser", err.Error()), nil
@@ -137,6 +150,29 @@ func rcBrowserLogin(ctx context.Context, in rc.Params) (rc.Params, error) {
 	}
 	return ok("cookie", res.Cookie), nil
 }
+
+// browserProfileDir is where the desktop sign-in browser keeps its profile, so
+// a later silent refresh can reuse the signed-in session. The browser encrypts
+// its cookie store with the operating system's keystore.
+func browserProfileDir() string { return filepath.Join(e.dataDir, "browser-profile") }
+
+func rcSessionSilentRefresh(ctx context.Context, in rc.Params) (rc.Params, error) {
+	// Hold off if a refresh is already running.
+	if !refreshMu.TryLock() {
+		return fail("busy", "refresh already running"), nil
+	}
+	defer refreshMu.Unlock()
+	res, err := browserlogin.Refresh(ctx, profile.Get().Domain+"/main", browserProfileDir())
+	if err != nil {
+		return fail("refresh_failed", err.Error()), nil
+	}
+	if err := setSession(ctx, res.Cookie); err != nil {
+		return fail("session_invalid", err.Error()), nil
+	}
+	return ok("cookie", res.Cookie), nil
+}
+
+var refreshMu sync.Mutex
 
 // ------------------------------------------------------------------ vault
 

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -10,6 +11,8 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart';
 
 import '../app_state.dart';
+import '../library.dart';
+import '../thumbnailer.dart';
 
 const _vault = 'mvault:';
 
@@ -20,6 +23,17 @@ class Entry {
   final bool isDir;
 }
 
+class _UpItem {
+  _UpItem(this.id, this.name, this.src, this.temp);
+  final String id, name, src;
+  final bool temp; // a picker cache copy that we delete afterwards
+  int done = 0, size = 0;
+  String state = 'queued';
+  String? error;
+}
+
+enum _DupChoice { skip, anyway, cancel }
+
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key, required this.state});
   final AppState state;
@@ -27,42 +41,62 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateMixin {
+  static const _tabNames = ['All', 'Photos', 'Videos', 'Documents', 'Audio'];
+
   String cwd = '';
   List<Entry> items = [];
   bool loading = true;
   String? error;
-  List<Map<String, dynamic>> transferring = [];
-  final List<String> toast = [];
-  Timer? _t;
+  bool searching = false;
+  final q = TextEditingController();
+  late final Library lib;
+  late final TabController tabs;
+  final Map<String, _UpItem> ups = {};
+  Timer? _poll;
+  int _epoch = 0;
 
   AppState get s => widget.state;
 
   @override
   void initState() {
     super.initState();
+    lib = Library(s.core);
+    tabs = TabController(length: _tabNames.length, vsync: this)
+      ..addListener(() {
+        if (!tabs.indexIsChanging) setState(() {});
+      });
+    _epoch = s.sessionEpoch;
+    s.addListener(_onApp);
     _load();
-    _t = Timer.periodic(const Duration(seconds: 1), (_) => _stats());
+    lib.refresh();
   }
 
   @override
   void dispose() {
-    _t?.cancel();
+    s.removeListener(_onApp);
+    _poll?.cancel();
+    tabs.dispose();
+    q.dispose();
+    lib.dispose();
     super.dispose();
   }
 
-  void _snack(String m) =>
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
-
-  Future<void> _stats() async {
-    try {
-      final r = await s.core.rpc('core/stats');
-      final t = (r['transferring'] as List? ?? []).cast<Map<String, dynamic>>();
-      if (mounted && (t.isNotEmpty || transferring.isNotEmpty)) {
-        setState(() => transferring = t);
-      }
-    } catch (_) {}
+  // A silent session refresh happened: reload quietly, no prompt.
+  void _onApp() {
+    if (s.sessionEpoch != _epoch) {
+      _epoch = s.sessionEpoch;
+      _load();
+      lib.refresh(force: true);
+    }
   }
+
+  void _snack(String m) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(m)));
+  }
+
+  // ---- folder browser --------------------------------------------------------
 
   Future<void> _load() async {
     setState(() { loading = true; error = null; });
@@ -71,18 +105,23 @@ class _HomeScreenState extends State<HomeScreen> {
       final list = (r['list'] as List? ?? []).cast<Map<String, dynamic>>();
       items = [
         for (final e in list)
-          Entry(e['Name'] as String, e['Path'] as String,
-              (e['Size'] as num).toInt(), e['IsDir'] == true)
+          if (!(cwd.isEmpty && (e['Name'] as String).startsWith('.melyqon')))
+            Entry(e['Name'] as String, e['Path'] as String, (e['Size'] as num).toInt(), e['IsDir'] == true)
       ]..sort((a, b) {
           if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
           return a.name.toLowerCase().compareTo(b.name.toLowerCase());
         });
     } catch (e) {
-      // A brand-new drive has no folder yet.
       items = [];
       if (!e.toString().contains('not found')) error = e.toString();
+      s.sessionCheck(); // start silent recovery right away if the session died
     }
     if (mounted) setState(() => loading = false);
+  }
+
+  Future<void> _reloadAll() async {
+    await _load();
+    await lib.refresh(force: true);
   }
 
   Future<void> _job(String method, Map<String, dynamic> body, String label,
@@ -94,40 +133,170 @@ class _HomeScreenState extends State<HomeScreen> {
       await Future<void>.delayed(const Duration(seconds: 1));
       final st = await s.core.rpc('job/status', {'jobid': id});
       if (st['finished'] == true) {
-        if (st['success'] == true) {
-          _snack('$label: done');
-        } else {
-          _snack('$label failed: ${st['error']}');
-        }
+        _snack(st['success'] == true ? '$label: done' : '$label failed: ${st['error']}');
         whenDone?.call();
-        if (mounted) _load();
+        if (mounted) _reloadAll();
         return;
       }
     }
   }
 
+  // ---- upload with pre-flight duplicate check --------------------------------
+
   Future<void> _upload() async {
     final res = await FilePicker.platform.pickFiles(allowMultiple: true);
     if (res == null) return;
-    for (final f in res.files) {
-      final path = f.path;
-      if (path == null) continue;
-      final isTemp = s.core.isMobile; // picker copies into cache on mobile
-      unawaited(_job(
-        'operations/copyfile',
-        {
-          'srcFs': p.dirname(path),
-          'srcRemote': p.basename(path),
-          'dstFs': _vault,
-          'dstRemote': p.posix.join(cwd, p.basename(path)),
-        },
-        'Uploading ${p.basename(path)}',
-        whenDone: () {
-          if (isTemp) { try { File(path).deleteSync(); } catch (_) {} } // no local bloat
-        },
-      ));
+    final temp = s.core.isMobile; // picker copies into cache on mobile
+    final picked = res.files.where((f) => f.path != null).toList();
+    if (picked.isEmpty) return;
+
+    final req = [
+      for (final f in picked) {'src': f.path!, 'dst': p.posix.join(cwd, f.name)}
+    ];
+    Map<String, dynamic> chk;
+    try {
+      chk = await s.core.rpc('melyqon/upload/check', {'files': req});
+    } catch (e) {
+      _snack('Could not check files: $e');
+      s.sessionCheck();
+      return;
+    }
+    if (chk['ok'] != true) {
+      _snack(chk['message'] as String? ?? 'Could not check files.');
+      return;
+    }
+    final results = (chk['results'] as List).cast<Map<String, dynamic>>();
+    final dups = results.where((r) => r['status'] == 'exists' || r['status'] == 'duplicate').toList();
+
+    var choice = _DupChoice.skip;
+    if (dups.isNotEmpty) {
+      choice = await _askDuplicates(dups, results.length);
+      if (choice == _DupChoice.cancel) {
+        if (temp) for (final r in results) { _rm(r['src'] as String); }
+        return;
+      }
+    }
+    final go = results.where((r) =>
+        r['status'] == 'new' ||
+        (choice == _DupChoice.anyway && (r['status'] == 'exists' || r['status'] == 'duplicate'))).toList();
+    final skipped = results.where((r) => !go.contains(r)).toList();
+    if (temp) for (final r in skipped) { _rm(r['src'] as String); }
+    if (go.isEmpty) {
+      _snack(dups.length == results.length
+          ? 'Already uploaded. Nothing was sent, so no data used.'
+          : 'Nothing to upload.');
+      return;
+    }
+    if (skipped.isNotEmpty) {
+      _snack('${skipped.length} already uploaded, skipped. Uploading ${go.length}.');
+    }
+    for (final r in go) {
+      try {
+        final st = await s.core.rpc('melyqon/upload/start', {'src': r['src'], 'dst': r['dst']});
+        if (st['ok'] == true) {
+          final id = st['id'] as String;
+          ups[id] = _UpItem(id, p.basename(r['src'] as String), r['src'] as String, temp)
+            ..size = ((r['size'] ?? 0) as num).toInt();
+        }
+      } catch (e) {
+        _snack('Upload failed to start: $e');
+      }
+    }
+    setState(() {});
+    _startPolling();
+  }
+
+  void _rm(String path) {
+    try {
+      File(path).deleteSync();
+    } catch (_) {}
+  }
+
+  Future<_DupChoice> _askDuplicates(List<Map<String, dynamic>> dups, int total) async {
+    final r = await showDialog<_DupChoice>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: Text(dups.length == total ? 'Already uploaded' : 'Some files are already uploaded'),
+        content: SizedBox(
+          width: double.maxFinite,
+          child: ListView(shrinkWrap: true, children: [
+            Text(dups.length == total
+                ? 'These files are already in your drive. Skipping saves your mobile data.'
+                : '${dups.length} of $total files are already in your drive. Skipping saves your mobile data.'),
+            const SizedBox(height: 12),
+            for (final d in dups.take(8))
+              ListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.check_circle_outline),
+                title: Text(p.basename(d['src'] as String), maxLines: 1, overflow: TextOverflow.ellipsis),
+                subtitle: Text(d['status'] == 'exists' ? 'Same file is already here' : 'Already stored as ${d['existing']}',
+                    maxLines: 1, overflow: TextOverflow.ellipsis),
+              ),
+            if (dups.length > 8) Text('…and ${dups.length - 8} more'),
+          ]),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, _DupChoice.cancel), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.pop(context, _DupChoice.anyway), child: const Text('Upload anyway')),
+          FilledButton(onPressed: () => Navigator.pop(context, _DupChoice.skip), child: const Text('Skip duplicates')),
+        ],
+      ),
+    );
+    return r ?? _DupChoice.cancel;
+  }
+
+  void _startPolling() {
+    _poll ??= Timer.periodic(const Duration(milliseconds: 700), (_) => _pollUploads());
+  }
+
+  bool _polling = false;
+
+  Future<void> _pollUploads() async {
+    if (_polling || ups.isEmpty) return;
+    _polling = true;
+    try {
+      final r = await s.core.rpc('melyqon/upload/status');
+      final jobs = (r['jobs'] as List? ?? []).cast<Map<String, dynamic>>();
+      final finished = <String>[];
+      for (final j in jobs) {
+        final u = ups[j['id']];
+        if (u == null) continue;
+        u.done = ((j['done'] ?? 0) as num).toInt();
+        u.state = j['state'] as String? ?? u.state;
+        u.error = j['error'] as String?;
+        if (u.state == 'done' || u.state == 'failed' || u.state == 'canceled') {
+          finished.add(u.id);
+          if (u.state == 'done') await _afterUpload(u, j['hash'] as String?);
+          if (u.state == 'failed') _snack('${u.name}: ${u.error ?? 'upload failed'}');
+          if (u.temp) _rm(u.src);
+        }
+      }
+      for (final id in finished) { ups.remove(id); }
+      if (ups.isEmpty) {
+        _poll?.cancel();
+        _poll = null;
+        if (finished.isNotEmpty) _reloadAll();
+      }
+      if (mounted) setState(() {});
+    } catch (_) {
+      s.sessionCheck();
+    } finally {
+      _polling = false;
     }
   }
+
+  // Encrypted ~15 KB preview, made on this device while the original is here.
+  Future<void> _afterUpload(_UpItem u, String? hash) async {
+    if (hash == null || hash.length < 32) return;
+    final bytes = await Thumbnailer.make(u.src);
+    if (bytes == null) return;
+    try {
+      await s.core.rpc('melyqon/thumb/put', {'id': hash.substring(0, 32), 'data': base64Encode(bytes)});
+    } catch (_) {}
+  }
+
+  // ---- file actions ----------------------------------------------------------
 
   Future<void> _mkdir() async {
     final name = await _ask('New folder', '');
@@ -151,22 +320,24 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Future<void> _rename(Entry e) async {
-    final n = await _ask('Rename', e.name);
-    if (n == null || n.isEmpty || n == e.name) return;
-    final dst = p.posix.join(p.posix.dirname(e.path) == '.' ? '' : p.posix.dirname(e.path), n);
-    if (e.isDir) {
-      await _job('sync/move', {'srcFs': '$_vault${e.path}', 'dstFs': '$_vault$dst', 'createEmptySrcDirs': true}, 'Renaming');
+  Future<void> _rename(String path, bool isDir) async {
+    final n = await _ask('Rename', p.posix.basename(path));
+    if (n == null || n.isEmpty || n == p.posix.basename(path)) return;
+    final parent = p.posix.dirname(path) == '.' ? '' : p.posix.dirname(path);
+    final dst = p.posix.join(parent, n);
+    if (isDir) {
+      await _job('sync/move', {'srcFs': '$_vault$path', 'dstFs': '$_vault$dst', 'createEmptySrcDirs': true}, 'Renaming');
     } else {
-      await _job('operations/movefile', {'srcFs': _vault, 'srcRemote': e.path, 'dstFs': _vault, 'dstRemote': dst}, 'Renaming');
+      await _job('operations/movefile', {'srcFs': _vault, 'srcRemote': path, 'dstFs': _vault, 'dstRemote': dst}, 'Renaming');
     }
+    await s.core.rpc('melyqon/catalog/move', {'from': path, 'to': dst});
   }
 
-  Future<void> _delete(Entry e) async {
+  Future<void> _delete(String path, bool isDir) async {
     final ok = await showDialog<bool>(
       context: context,
       builder: (_) => AlertDialog(
-        title: Text('Delete ${e.name}?'),
+        title: Text('Delete ${p.posix.basename(path)}?'),
         content: const Text('This cannot be undone.'),
         actions: [
           TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
@@ -175,47 +346,52 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
     );
     if (ok != true) return;
-    await s.core.rpc(e.isDir ? 'operations/purge' : 'operations/deletefile', {'fs': _vault, 'remote': e.path});
-    _load();
+    await s.core.rpc(isDir ? 'operations/purge' : 'operations/deletefile', {'fs': _vault, 'remote': path});
+    await s.core.rpc('melyqon/catalog/forget', {'path': path});
+    _reloadAll();
   }
 
-  Future<void> _download(Entry e) async {
+  Future<void> _download(String path) async {
+    final name = p.posix.basename(path);
     final dir = s.core.isMobile
         ? await getApplicationDocumentsDirectory()
         : (await getDownloadsDirectory()) ?? await getApplicationDocumentsDirectory();
-    final dest = p.join(dir.path, e.name);
+    final dest = p.join(dir.path, name);
     await _job(
       'operations/copyfile',
-      {'srcFs': _vault, 'srcRemote': e.path, 'dstFs': dir.path, 'dstRemote': e.name},
-      'Downloading ${e.name}',
+      {'srcFs': _vault, 'srcRemote': path, 'dstFs': dir.path, 'dstRemote': name},
+      'Downloading $name',
       whenDone: () {
-        if (s.core.isMobile) {
-          Share.shareXFiles([XFile(dest)]);
-        }
+        if (s.core.isMobile) Share.shareXFiles([XFile(dest)]);
       },
     );
   }
 
-  Future<void> _open(Entry e) async {
-    if (e.isDir) {
-      cwd = e.path;
-      return _load();
-    }
-    final ext = p.extension(e.name).toLowerCase();
-    final url = s.core.streamUrl(e.path);
+  Future<void> _openFile(String path) async {
+    final name = p.posix.basename(path);
+    final ext = p.extension(name).toLowerCase();
+    final url = s.core.streamUrl(path);
     if (const ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp'].contains(ext)) {
       await showDialog<void>(
           context: context,
           builder: (_) => Dialog(child: InteractiveViewer(child: Image.network(url))));
     } else if (const ['.mp4', '.mkv', '.mov', '.webm', '.m4v', '.mp3', '.m4a', '.flac', '.wav', '.ogg'].contains(ext)) {
       if (Platform.isWindows || Platform.isLinux) {
-        // Streams over loopback with Range support; no local copy is made.
         await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
       } else {
-        await Navigator.push(context, MaterialPageRoute<void>(builder: (_) => _Player(url: url, title: e.name)));
+        await Navigator.push(context, MaterialPageRoute<void>(builder: (_) => _Player(url: url, title: name)));
       }
     } else {
-      await _download(e);
+      await _download(path);
+    }
+  }
+
+  void _openEntry(Entry e) {
+    if (e.isDir) {
+      cwd = e.path;
+      _load();
+    } else {
+      _openFile(e.path);
     }
   }
 
@@ -233,25 +409,61 @@ class _HomeScreenState extends State<HomeScreen> {
     return '${v.toStringAsFixed(i == 0 ? 0 : 1)} ${u[i]}';
   }
 
+  IconData _icon(int cat) {
+    switch (cat) {
+      case Cat.photo: return Icons.image_outlined;
+      case Cat.video: return Icons.movie_outlined;
+      case Cat.audio: return Icons.audiotrack_outlined;
+      case Cat.doc: return Icons.description_outlined;
+      default: return Icons.insert_drive_file_outlined;
+    }
+  }
+
+  // ---- build -----------------------------------------------------------------
+
+  bool get _folderMode => tabs.index == 0 && q.text.trim().isEmpty;
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        leading: cwd.isEmpty ? null : IconButton(icon: const Icon(Icons.arrow_back), onPressed: _up),
-        title: Text(cwd.isEmpty ? 'Melyqon Cloud Storage' : p.posix.basename(cwd)),
+        leading: _folderMode && cwd.isNotEmpty
+            ? IconButton(icon: const Icon(Icons.arrow_back), onPressed: _up)
+            : null,
+        title: searching
+            ? TextField(
+                controller: q,
+                autofocus: true,
+                decoration: const InputDecoration(hintText: 'Search all files', border: InputBorder.none),
+                onChanged: (_) => setState(() {}),
+              )
+            : Text(_folderMode && cwd.isNotEmpty ? p.posix.basename(cwd) : 'Melyqon Cloud Storage'),
         actions: [
-          IconButton(icon: const Icon(Icons.refresh), onPressed: _load),
+          IconButton(
+            icon: Icon(searching ? Icons.close : Icons.search),
+            onPressed: () => setState(() {
+              searching = !searching;
+              if (!searching) q.clear();
+            }),
+          ),
+          IconButton(icon: const Icon(Icons.refresh), onPressed: _reloadAll),
           IconButton(icon: const Icon(Icons.settings_outlined), onPressed: () => _settings(context)),
         ],
+        bottom: TabBar(
+          controller: tabs,
+          isScrollable: true,
+          tabAlignment: TabAlignment.start,
+          tabs: [for (final t in _tabNames) Tab(text: t)],
+        ),
       ),
       floatingActionButton: Column(mainAxisSize: MainAxisSize.min, children: [
-        FloatingActionButton.small(heroTag: 'mk', onPressed: _mkdir, child: const Icon(Icons.create_new_folder_outlined)),
+        if (_folderMode)
+          FloatingActionButton.small(heroTag: 'mk', onPressed: _mkdir, child: const Icon(Icons.create_new_folder_outlined)),
         const SizedBox(height: 10),
         FloatingActionButton.extended(heroTag: 'up', onPressed: _upload, icon: const Icon(Icons.upload), label: const Text('Upload')),
       ]),
       body: Column(children: [
-        if (s.notice != null)
-          MaterialBanner(content: Text(s.notice!), actions: const [SizedBox()]),
+        if (s.notice != null) MaterialBanner(content: Text(s.notice!), actions: const [SizedBox()]),
         if (s.mounts.isNotEmpty)
           ListTile(
             dense: true,
@@ -259,52 +471,168 @@ class _HomeScreenState extends State<HomeScreen> {
             title: Text('Mounted as ${s.mounts.first}'),
             trailing: TextButton(onPressed: s.unmount, child: const Text('Eject')),
           ),
-        if (transferring.isNotEmpty)
-          Column(children: [
-            for (final t in transferring.take(3))
-              ListTile(
-                dense: true,
-                title: Text('${t['name']}', maxLines: 1, overflow: TextOverflow.ellipsis),
-                subtitle: LinearProgressIndicator(value: ((t['percentage'] ?? 0) as num) / 100),
-                trailing: Text('${_size(((t['speed'] ?? 0) as num).toInt())}/s'),
-              ),
-          ]),
-        Expanded(
-          child: loading
-              ? const Center(child: CircularProgressIndicator())
-              : error != null
-                  ? Center(child: Text(error!))
-                  : items.isEmpty
-                      ? const Center(child: Text('Nothing here yet. Tap Upload.'))
-                      : RefreshIndicator(
-                          onRefresh: _load,
-                          child: ListView.builder(
-                            itemCount: items.length,
-                            itemBuilder: (_, i) {
-                              final e = items[i];
-                              return ListTile(
-                                leading: Icon(e.isDir ? Icons.folder : Icons.insert_drive_file_outlined),
-                                title: Text(e.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                                subtitle: e.isDir ? null : Text(_size(e.size)),
-                                onTap: () => _open(e),
-                                trailing: PopupMenuButton<String>(
-                                  onSelected: (v) {
-                                    if (v == 'dl') _download(e);
-                                    if (v == 'rn') _rename(e);
-                                    if (v == 'rm') _delete(e);
-                                  },
-                                  itemBuilder: (_) => [
-                                    if (!e.isDir) const PopupMenuItem(value: 'dl', child: Text('Download')),
-                                    const PopupMenuItem(value: 'rn', child: Text('Rename')),
-                                    const PopupMenuItem(value: 'rm', child: Text('Delete')),
-                                  ],
-                                ),
-                              );
-                            },
-                          ),
-                        ),
-        ),
+        if (ups.isNotEmpty) _uploadPanel(),
+        Expanded(child: _folderMode ? _folderList() : _libraryView()),
       ]),
+    );
+  }
+
+  Widget _uploadPanel() {
+    final list = ups.values.toList();
+    final total = list.fold<int>(0, (a, u) => a + u.size);
+    final done = list.fold<int>(0, (a, u) => a + u.done);
+    return Card(
+      margin: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text('Uploading ${list.length} file${list.length == 1 ? '' : 's'}  ·  ${_size(done)} of ${_size(total)}'),
+          const SizedBox(height: 6),
+          LinearProgressIndicator(value: total == 0 ? null : done / total),
+          for (final u in list.take(3))
+            ListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              title: Text(u.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+              subtitle: Text(u.state == 'queued' ? 'Waiting…' : '${u.size == 0 ? 0 : (u.done * 100 ~/ u.size)}%'),
+              trailing: IconButton(
+                icon: const Icon(Icons.close),
+                onPressed: () => s.core.rpc('melyqon/upload/cancel', {'id': u.id}),
+              ),
+            ),
+        ]),
+      ),
+    );
+  }
+
+  Widget _folderList() {
+    if (loading) return const Center(child: CircularProgressIndicator());
+    if (error != null) return Center(child: Text(error!));
+    if (items.isEmpty) return const Center(child: Text('Nothing here yet. Tap Upload.'));
+    return RefreshIndicator(
+      onRefresh: _reloadAll,
+      child: ListView.builder(
+        itemCount: items.length,
+        itemBuilder: (_, i) {
+          final e = items[i];
+          return ListTile(
+            leading: Icon(e.isDir ? Icons.folder : _icon(categoryOfName(e.name))),
+            title: Text(e.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+            subtitle: e.isDir ? null : Text(_size(e.size)),
+            onTap: () => _openEntry(e),
+            trailing: PopupMenuButton<String>(
+              onSelected: (v) {
+                if (v == 'dl') _download(e.path);
+                if (v == 'rn') _rename(e.path, e.isDir);
+                if (v == 'rm') _delete(e.path, e.isDir);
+              },
+              itemBuilder: (_) => [
+                if (!e.isDir) const PopupMenuItem(value: 'dl', child: Text('Download')),
+                const PopupMenuItem(value: 'rn', child: Text('Rename')),
+                const PopupMenuItem(value: 'rm', child: Text('Delete')),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _libraryView() {
+    return ListenableBuilder(
+      listenable: lib,
+      builder: (context, _) {
+        if (lib.loading && !lib.loaded) return const Center(child: CircularProgressIndicator());
+        if (lib.error != null && !lib.loaded) {
+          return Center(child: Text(lib.error!));
+        }
+        final cat = tabs.index == 0 ? null : tabs.index;
+        final list = lib.by(cat, q.text);
+        if (list.isEmpty) {
+          return Center(child: Text(q.text.trim().isEmpty ? 'No ${_tabNames[tabs.index].toLowerCase()} yet.' : 'No matches.'));
+        }
+        final media = tabs.index == 1 || tabs.index == 2;
+        return RefreshIndicator(
+          onRefresh: () => lib.refresh(force: true),
+          child: media ? _grid(list) : _flatList(list),
+        );
+      },
+    );
+  }
+
+  Widget _grid(List<LibItem> list) {
+    return GridView.builder(
+      padding: const EdgeInsets.all(4),
+      cacheExtent: 800,
+      physics: const AlwaysScrollableScrollPhysics(),
+      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+        maxCrossAxisExtent: 140,
+        mainAxisSpacing: 4,
+        crossAxisSpacing: 4,
+      ),
+      itemCount: list.length,
+      addAutomaticKeepAlives: false,
+      itemBuilder: (_, i) {
+        final it = list[i];
+        return GestureDetector(
+          onTap: () => _openFile(it.path),
+          onLongPress: () => _itemMenu(it),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(6),
+            child: Stack(fit: StackFit.expand, children: [
+              ColoredBox(
+                color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                child: it.thumb == null
+                    ? Icon(_icon(it.cat), size: 36)
+                    : Image.network(
+                        s.core.thumbUrl(it.thumb!),
+                        fit: BoxFit.cover,
+                        cacheWidth: 300, // decode small: smooth scrolling, tiny RAM
+                        gaplessPlayback: true,
+                        errorBuilder: (_, __, ___) => Icon(_icon(it.cat), size: 36),
+                      ),
+              ),
+              if (it.cat == Cat.video)
+                const Positioned(
+                  right: 6,
+                  bottom: 6,
+                  child: Icon(Icons.play_circle_fill, color: Colors.white, size: 22, shadows: [Shadow(blurRadius: 4)]),
+                ),
+            ]),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _flatList(List<LibItem> list) {
+    return ListView.builder(
+      physics: const AlwaysScrollableScrollPhysics(),
+      itemCount: list.length,
+      itemBuilder: (_, i) {
+        final it = list[i];
+        return ListTile(
+          leading: Icon(_icon(it.cat)),
+          title: Text(it.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+          subtitle: Text('${_size(it.size)}${it.folder.isEmpty ? '' : '  ·  ${it.folder}'}', maxLines: 1, overflow: TextOverflow.ellipsis),
+          onTap: () => _openFile(it.path),
+          trailing: IconButton(icon: const Icon(Icons.more_vert), onPressed: () => _itemMenu(it)),
+        );
+      },
+    );
+  }
+
+  void _itemMenu(LibItem it) {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (_) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ListTile(title: Text(it.name, maxLines: 1, overflow: TextOverflow.ellipsis), subtitle: Text(it.folder.isEmpty ? 'Drive' : it.folder)),
+          ListTile(leading: const Icon(Icons.download), title: const Text('Download'), onTap: () { Navigator.pop(context); _download(it.path); }),
+          ListTile(leading: const Icon(Icons.drive_file_rename_outline), title: const Text('Rename'), onTap: () { Navigator.pop(context); _rename(it.path, false); }),
+          ListTile(leading: const Icon(Icons.delete_outline), title: const Text('Delete'), onTap: () { Navigator.pop(context); _delete(it.path, false); }),
+        ]),
+      ),
     );
   }
 
@@ -315,6 +643,16 @@ class _HomeScreenState extends State<HomeScreen> {
       builder: (_) => _Settings(state: s),
     );
   }
+}
+
+/// Same extension table the engine uses, for icons in the folder view.
+int categoryOfName(String name) {
+  final e = p.extension(name).toLowerCase();
+  if (Thumbnailer.imageExts.contains(e) || const {'.tif', '.tiff', '.dng', '.avif'}.contains(e)) return Cat.photo;
+  if (Thumbnailer.videoExts.contains(e) || const {'.mpg', '.mpeg', '.wmv', '.flv', '.ts'}.contains(e)) return Cat.video;
+  if (const {'.mp3', '.m4a', '.flac', '.wav', '.ogg', '.aac', '.opus', '.wma', '.amr'}.contains(e)) return Cat.audio;
+  if (const {'.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.txt', '.md', '.csv', '.rtf', '.odt', '.ods', '.odp', '.epub', '.json', '.xml', '.html'}.contains(e)) return Cat.doc;
+  return Cat.other;
 }
 
 class _Settings extends StatefulWidget {

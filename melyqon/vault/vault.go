@@ -256,3 +256,24 @@ func CryptKeys(dek []byte) (password, salt string) {
 	}
 	return derive("melyqon/crypt/password/v1"), derive("melyqon/crypt/salt/v1")
 }
+
+// Seal encrypts plain with a key derived from the DEK and a purpose label, so
+// app data (catalog, caches) can be stored anywhere, including the cloud
+// account, without revealing anything. Distinct labels give distinct keys.
+func Seal(dek []byte, label string, plain []byte) []byte {
+	return seal(labelKey(dek, label), plain, "melyqon/sealed/"+label)
+}
+
+// Open reverses Seal.
+func Open(dek []byte, label string, blob []byte) ([]byte, error) {
+	return open(labelKey(dek, label), blob, "melyqon/sealed/"+label)
+}
+
+func labelKey(dek []byte, label string) []byte {
+	r := hkdf.New(sha256.New, dek, nil, []byte("melyqon/label-key/v1/"+label))
+	out := make([]byte, 32)
+	if _, err := io.ReadFull(r, out); err != nil {
+		panic(err)
+	}
+	return out
+}

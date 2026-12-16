@@ -22,6 +22,9 @@ class AppState extends ChangeNotifier {
   List<String> mounts = [];
   int _cookieRev = 0;
   Timer? _poll;
+  int sessionEpoch = 0; // bumps after a silent refresh so screens reload
+  DateTime _lastOk = DateTime.now();
+  Future<bool>? _refreshing;
 
   Future<void> boot() async {
     try {
@@ -32,8 +35,14 @@ class AppState extends ChangeNotifier {
       if (cookie == null) return _go(Phase.needLogin);
       final r = await core.rpc('melyqon/session/set', {'cookie': cookie});
       if (r['ok'] != true) {
-        message = 'Your session expired. Please sign in again.';
-        return _go(Phase.needLogin);
+        // Stored cookie is stale. The browser/web view session is often still
+        // alive, so try to pick it up silently before bothering the user.
+        if (!await trySilentRefresh()) {
+          message = 'Please sign in to TeraBox again.';
+          return _go(Phase.needLogin);
+        }
+      } else {
+        _lastOk = DateTime.now();
       }
       await _afterSession();
     } catch (e) {
@@ -90,6 +99,7 @@ class AppState extends ChangeNotifier {
     final r = await core.rpc('melyqon/session/set', {'cookie': cookie});
     if (r['ok'] != true) return false;
     await secure.setCookie(cookie);
+    _lastOk = DateTime.now();
     await _afterSession();
     return true;
   }
@@ -174,7 +184,7 @@ class AppState extends ChangeNotifier {
     phase = Phase.ready;
     notifyListeners();
     _poll?.cancel();
-    _poll = Timer.periodic(const Duration(seconds: 15), (_) async {
+    _poll = Timer.periodic(const Duration(seconds: 4), (_) async {
       try {
         await _syncState();
         notifyListeners();
@@ -187,37 +197,96 @@ class AppState extends ChangeNotifier {
 
   // ---- silent session recovery ------------------------------------------
 
-  /// The engine rolls the cookie by itself on normal traffic. If TeraBox still
-  /// rejects it: mobile re-reads the web view's persistent cookie jar in a
-  /// hidden web view (no UI). Desktop asks for a one-click sign-in.
-  Future<void> _recoverSession() async {
-    if (core.isMobile) {
-      final c = await _headlessCookie();
-      if (c != null) {
-        final r = await core.rpc('melyqon/session/set', {'cookie': c});
-        if (r['ok'] == true) {
-          await secure.setCookie(c);
-          return;
-        }
+  /// Re-acquires the session without any UI. The engine already adopts cookies
+  /// TeraBox re-issues on normal traffic; this covers the case where it still
+  /// says the session is dead:
+  ///  * mobile  - a hidden web view re-reads the persistent cookie jar
+  ///  * desktop - the engine asks an invisible browser (saved profile)
+  /// Concurrent callers share one attempt.
+  Future<bool> trySilentRefresh() {
+    return _refreshing ??= _silentRefresh().whenComplete(() => _refreshing = null);
+  }
+
+  Future<bool> _silentRefresh() async {
+    try {
+      String? cookie;
+      if (core.isMobile) {
+        cookie = await _headlessCookie();
+        if (cookie == null) return false;
+        final r = await core.rpc('melyqon/session/set', {'cookie': cookie});
+        if (r['ok'] != true) return false;
+      } else {
+        final r = await core.rpc('melyqon/session/silentRefresh');
+        if (r['ok'] != true) return false;
+        cookie = r['cookie'] as String?;
       }
+      if (cookie != null) await secure.setCookie(cookie);
+      _lastOk = DateTime.now();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Only when the silent attempt failed does the user see a prompt.
+  Future<void> _recoverSession() async {
+    if (await trySilentRefresh()) {
+      sessionEpoch++;
+      notifyListeners();
+      return;
     }
     message = 'Please sign in to TeraBox again to continue.';
     _poll?.cancel();
     _go(Phase.needLogin);
   }
 
+  /// Screens call this after a failed request so recovery starts immediately
+  /// instead of waiting for the next poll.
+  Future<void> sessionCheck() async {
+    try {
+      await _syncState();
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  /// Called when the app returns to the foreground.
+  Future<void> onResume() async {
+    if (phase != Phase.ready) return;
+    await sessionCheck();
+    // Refresh well before TeraBox would expire the session.
+    if (phase == Phase.ready && DateTime.now().difference(_lastOk) > const Duration(hours: 12)) {
+      unawaited(trySilentRefresh());
+    }
+  }
+
   Future<String?> _headlessCookie() async {
-    final done = Completer<String?>();
-    final web = HeadlessInAppWebView(
-      initialUrlRequest: URLRequest(url: WebUri('https://www.terabox.com/main')),
-      onLoadStop: (c, url) async {
-        if (!done.isCompleted) done.complete(await readCookies());
-      },
-    );
-    await web.run();
-    final out = await done.future.timeout(const Duration(seconds: 25), onTimeout: () => null);
-    await web.dispose();
-    return out;
+    for (final url in const ['https://www.terabox.com/main', 'https://www.terabox.com']) {
+      final done = Completer<String?>();
+      final web = HeadlessInAppWebView(
+        initialUrlRequest: URLRequest(url: WebUri(url)),
+        initialSettings: InAppWebViewSettings(
+          thirdPartyCookiesEnabled: true,
+          sharedCookiesEnabled: true,
+          preferredContentMode: UserPreferredContentMode.DESKTOP,
+        ),
+        onLoadStop: (c, u) async {
+          // give the site a moment to re-issue its cookies
+          await Future<void>.delayed(const Duration(seconds: 2));
+          if (!done.isCompleted) done.complete(await readCookies(u?.uriValue));
+        },
+      );
+      try {
+        await web.run();
+        final c = await done.future.timeout(const Duration(seconds: 20), onTimeout: () => null);
+        if (c != null) return c;
+      } catch (_) {
+      } finally {
+        try {
+          await web.dispose();
+        } catch (_) {}
+      }
+    }
+    return null;
   }
 
   /// Reads the session from the web view's cookie jar. TeraBox often redirects
