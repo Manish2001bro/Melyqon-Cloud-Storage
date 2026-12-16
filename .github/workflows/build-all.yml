@@ -265,6 +265,7 @@ jobs:
           go install golang.org/x/mobile/cmd/gobind@latest
           gomobile init
           go mod download golang.org/x/mobile
+          mkdir -p app/packages/melyqon_core/ios/Frameworks
           gomobile bind -v -target=ios/arm64 -trimpath \
             -ldflags "-s -w -X github.com/rclone/rclone/melyqon/profile.PublicKey=${PROFILE_PUBKEY} -X github.com/rclone/rclone/melyqon/profile.URL=${PROFILE_URL}" \
             -o app/packages/melyqon_core/ios/Frameworks/Melyqonmobile.xcframework ./melyqon/melyqonmobile
