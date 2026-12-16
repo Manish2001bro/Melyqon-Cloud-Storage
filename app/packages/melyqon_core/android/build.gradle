@@ -1,26 +1,22 @@
 group 'com.melyqon.cloudstorage.core'
 version '1.0'
 
-buildscript {
-    ext.kotlin_version = '2.0.21'
-    repositories { google(); mavenCentral() }
-    dependencies { classpath 'com.android.tools.build:gradle:8.7.3' }
-}
-rootProject.allprojects { repositories { google(); mavenCentral() } }
-
+// Plain-Java plugin on purpose: no Kotlin Gradle plugin, so it works with any
+// AGP/Kotlin combination the host app uses. AGP comes from the app's root build.
 apply plugin: 'com.android.library'
-apply plugin: 'kotlin-android'
 
 android {
     namespace 'com.melyqon.cloudstorage.core'
     compileSdk 35
     defaultConfig { minSdk 26 }
-    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
-    kotlinOptions { jvmTarget = '17' }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
 }
 
 dependencies {
-    // The Go engine AAR (built by CI with gomobile). It is added to the app
-    // module as "implementation" by the CI patch step; here we only compile.
+    // The Go engine AAR (built by CI with gomobile). The app module adds it as
+    // "implementation" (see scripts/prepare_app.sh); here we only compile.
     compileOnly files('libs/melyqon.aar')
 }

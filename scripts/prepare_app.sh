@@ -16,6 +16,10 @@ fi
 
 case "$PLATFORM" in
 android)
+  # Newer Android build tools reject the old "proguard-android.txt" that some
+  # published plugins still reference. Point them at the optimizing variant.
+  grep -rl "proguard-android.txt" "$HOME"/.pub-cache/hosted/pub.dev/*/android 2>/dev/null \
+    | xargs -r sed -i "s/proguard-android\.txt/proguard-android-optimize.txt/g"
   M=android/app/src/main/AndroidManifest.xml
   sed -i "s/android:label=\"cloudstorage\"/android:label=\"$APP_NAME\"/" "$M"
   for f in android/app/build.gradle.kts android/app/build.gradle; do
