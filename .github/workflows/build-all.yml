@@ -284,7 +284,10 @@ jobs:
       - name: Package IPA
         run: |
           mkdir -p Payload && cp -R app/build/ios-xc/Build/Products/Release-iphoneos/Runner.app Payload/
+          echo "--- Runner.app contents"; du -sh Payload/Runner.app; ls Payload/Runner.app Payload/Runner.app/Frameworks || true
           zip -qry Melyqon-Cloud-Storage.ipa Payload
+          sz=$(stat -f%z Melyqon-Cloud-Storage.ipa); echo "IPA bytes: $sz"
+          [ "$sz" -gt 8000000 ] || { echo "::error::IPA is only $sz bytes - Flutter/engine frameworks were not embedded"; exit 1; }
       - uses: actions/upload-artifact@v4
         with: { name: Melyqon-Cloud-Storage.ipa, path: Melyqon-Cloud-Storage.ipa, if-no-files-found: error }
 

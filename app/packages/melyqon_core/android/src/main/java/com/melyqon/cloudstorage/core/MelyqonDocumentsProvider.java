@@ -263,28 +263,33 @@ public class MelyqonDocumentsProvider extends DocumentsProvider {
         } catch (IOException e) {
             throw new FileNotFoundException(String.valueOf(e.getMessage()));
         }
-        return ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.parseMode(mode), handler, err -> {
-            try {
-                if (err == null) {
-                    Conn c = conn();
-                    String p = URLEncoder.encode(vaultPath(docId), "UTF-8");
-                    HttpURLConnection h = (HttpURLConnection) new URL("http://" + c.addr + "/upload?t=" + c.token + "&p=" + p).openConnection();
-                    h.setRequestMethod("PUT");
-                    h.setDoOutput(true);
-                    h.setFixedLengthStreamingMode(tmp.length());
-                    try (InputStream in = new FileInputStream(tmp); OutputStream out = h.getOutputStream()) {
-                        byte[] buf = new byte[256 * 1024];
-                        int n;
-                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        try {
+            return ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.parseMode(mode), handler, err -> {
+                try {
+                    if (err == null) {
+                        Conn c = conn();
+                        String p = URLEncoder.encode(vaultPath(docId), "UTF-8");
+                        HttpURLConnection h = (HttpURLConnection) new URL("http://" + c.addr + "/upload?t=" + c.token + "&p=" + p).openConnection();
+                        h.setRequestMethod("PUT");
+                        h.setDoOutput(true);
+                        h.setFixedLengthStreamingMode(tmp.length());
+                        try (InputStream in = new FileInputStream(tmp); OutputStream out = h.getOutputStream()) {
+                            byte[] buf = new byte[256 * 1024];
+                            int n;
+                            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                        }
+                        h.getResponseCode();
+                        h.disconnect();
                     }
-                    h.getResponseCode();
-                    h.disconnect();
+                } catch (Exception ignored) {
+                } finally {
+                    tmp.delete(); // never leave a plaintext copy on the phone
                 }
-            } catch (Exception ignored) {
-            } finally {
-                tmp.delete(); // never leave a plaintext copy on the phone
-            }
-        });
+            });
+        } catch (IOException e) {
+            tmp.delete();
+            throw new FileNotFoundException(String.valueOf(e.getMessage()));
+        }
     }
 
     @Override
