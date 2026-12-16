@@ -84,15 +84,23 @@ class _MobileWebLogin extends StatefulWidget {
 
 class _MobileWebLoginState extends State<_MobileWebLogin> {
   bool done = false;
+  InAppWebViewController? ctl;
+  String? note;
 
-  Future<void> _check() async {
+  Future<void> _check([Uri? current]) async {
     if (done) return;
-    final c = await AppState.readCookies();
+    final c = await AppState.readCookies(current);
     if (c == null) return;
     done = true;
     final ok = await widget.state.loginWithCookie(c);
-    if (!ok) done = false;
+    if (!ok) {
+      done = false;
+      if (mounted) setState(() => note = 'Signed in, but TeraBox did not accept the session. Try again.');
+    }
   }
+
+  void _load(String url) =>
+      ctl?.loadUrl(urlRequest: URLRequest(url: WebUri(url)));
 
   @override
   Widget build(BuildContext context) {
@@ -100,17 +108,55 @@ class _MobileWebLoginState extends State<_MobileWebLogin> {
       appBar: AppBar(
         title: const Text('Sign in to TeraBox'),
         leading: IconButton(icon: const Icon(Icons.arrow_back), onPressed: widget.onBack),
+        actions: [
+          PopupMenuButton<String>(
+            tooltip: 'Other pages',
+            onSelected: _load,
+            itemBuilder: (_) => [
+              PopupMenuItem(value: widget.state.loginUrl, child: const Text('Login page')),
+              const PopupMenuItem(value: 'https://www.terabox.com/main', child: Text('My files page')),
+              const PopupMenuItem(value: 'https://www.terabox.com/wap/outlogin/login', child: Text('Alternative login page')),
+              const PopupMenuItem(value: 'https://www.terabox.com', child: Text('TeraBox home')),
+            ],
+          ),
+        ],
       ),
-      body: InAppWebView(
-        initialUrlRequest: URLRequest(url: WebUri(widget.state.loginUrl)),
-        initialSettings: InAppWebViewSettings(
-          javaScriptEnabled: true,
-          thirdPartyCookiesEnabled: true,
-          sharedCookiesEnabled: true,
+      body: Column(children: [
+        Container(
+          width: double.infinity,
+          color: Theme.of(context).colorScheme.secondaryContainer,
+          padding: const EdgeInsets.all(12),
+          child: Text(
+            note ??
+                'Tap “Log in” on the TeraBox page (use the page’s ☰ menu if you don’t see it) and sign in. '
+                    'This is a one-time sign-in: the TeraBox app’s own login can’t be shared with other apps. '
+                    'You will continue automatically.',
+            style: TextStyle(color: Theme.of(context).colorScheme.onSecondaryContainer),
+          ),
         ),
-        onLoadStop: (c, url) => _check(),
-        onUpdateVisitedHistory: (c, url, _) => _check(),
-      ),
+        Expanded(
+          child: InAppWebView(
+            initialUrlRequest: URLRequest(url: WebUri(widget.state.loginUrl)),
+            initialSettings: InAppWebViewSettings(
+              javaScriptEnabled: true,
+              thirdPartyCookiesEnabled: true,
+              sharedCookiesEnabled: true,
+              // Desktop layout shows a visible "Log in" button in the header.
+              preferredContentMode: UserPreferredContentMode.DESKTOP,
+            ),
+            onWebViewCreated: (c) => ctl = c,
+            onLoadStop: (c, url) => _check(url?.uriValue),
+            onUpdateVisitedHistory: (c, url, _) => _check(url?.uriValue),
+          ),
+        ),
+        SafeArea(
+          top: false,
+          child: TextButton(
+            onPressed: () => _check(),
+            child: const Text('I have signed in — continue'),
+          ),
+        ),
+      ]),
     );
   }
 }

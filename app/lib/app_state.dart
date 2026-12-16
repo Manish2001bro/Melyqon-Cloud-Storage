@@ -220,13 +220,25 @@ class AppState extends ChangeNotifier {
     return out;
   }
 
-  static Future<String?> readCookies() async {
+  /// Reads the session from the web view's cookie jar. TeraBox often redirects
+  /// to a regional domain (terabox.app, 1024terabox.com ...), so the page the
+  /// user is currently on is checked first, then every known TeraBox domain.
+  static Future<String?> readCookies([Uri? current]) async {
     final jar = CookieManager.instance();
-    for (final host in ['https://www.terabox.com', 'https://terabox.com']) {
-      final cookies = await jar.getCookies(url: WebUri(host));
-      if (cookies.any((c) => c.name == 'ndus' && (c.value as String).isNotEmpty)) {
-        return cookies.map((c) => '${c.name}=${c.value}').join('; ');
-      }
+    final hosts = <String>{
+      if (current != null && current.host.isNotEmpty) '${current.scheme}://${current.host}',
+      for (final d in const [
+        'terabox.com', '1024terabox.com', 'terabox.app', '1024tera.com',
+        'teraboxapp.com', 'terabox.fun'
+      ]) ...['https://www.$d', 'https://$d'],
+    };
+    for (final h in hosts) {
+      try {
+        final cookies = await jar.getCookies(url: WebUri(h));
+        if (cookies.any((c) => c.name == 'ndus' && ('${c.value}').isNotEmpty)) {
+          return cookies.map((c) => '${c.name}=${c.value}').join('; ');
+        }
+      } catch (_) {}
     }
     return null;
   }
