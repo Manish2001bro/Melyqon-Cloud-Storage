@@ -94,6 +94,11 @@ PLIST
   done
   ;;
 windows)
+  # flutter_inappwebview_windows uses <experimental/coroutine>, which the newest
+  # MSVC STL turns into a hard error unless this macro is defined. Defining it
+  # in CMake (before the plugins are added) covers every target.
+  sed -i 's/^project(\(.*\))$/project(\1)\nadd_compile_definitions(_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)/' windows/CMakeLists.txt
+  grep -n "SILENCE_EXPERIMENTAL" windows/CMakeLists.txt
   sed -i 's/L"cloudstorage"/L"Melyqon Cloud Storage"/' windows/runner/main.cpp
   sed -i -E 's/(VALUE "(FileDescription|ProductName)", ")[^"]*"/\1Melyqon Cloud Storage"/; s/(VALUE "CompanyName", ")[^"]*"/\1Melyqon"/' windows/runner/Runner.rc
   ;;

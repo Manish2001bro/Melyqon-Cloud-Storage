@@ -164,10 +164,6 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { name: core-windows, path: dist }
       - name: Prepare + build app
-        env:
-          # flutter_inappwebview_windows uses <experimental/coroutine>, which
-          # the newest MSVC STL turns into a hard error unless silenced.
-          CL: /D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
         run: |
           bash scripts/prepare_app.sh windows
           cd app && flutter build windows --release
