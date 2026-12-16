@@ -20,6 +20,38 @@ android)
   # published plugins still reference. Point them at the optimizing variant.
   grep -rl "proguard-android.txt" "$HOME"/.pub-cache/hosted/pub.dev/*/android 2>/dev/null \
     | xargs -r sed -i "s/proguard-android\.txt/proguard-android-optimize.txt/g"
+  # Some published plugins still compile against an old SDK (e.g. file_picker
+  # = 34) while Flutter's own libraries now require 36. Force every Android
+  # subproject to compileSdk 36 (reflection keeps it independent of AGP DSL).
+  for rootf in android/build.gradle.kts android/build.gradle; do
+    [ -f "$rootf" ] || continue
+    if [[ "$rootf" == *.kts ]]; then
+      cat >> "$rootf" <<'KTS'
+
+subprojects {
+    val forceSdk = Action<Project> {
+        val ext = extensions.findByName("android")
+        if (ext != null) {
+            ext.javaClass.methods.firstOrNull { it.name == "setCompileSdk" && it.parameterCount == 1 }
+                ?.invoke(ext, 36)
+        }
+    }
+    if (state.executed) forceSdk.execute(this) else afterEvaluate(forceSdk)
+}
+KTS
+    else
+      cat >> "$rootf" <<'GRV'
+
+subprojects { sp ->
+    def forceSdk = {
+        def ext = sp.extensions.findByName("android")
+        if (ext != null) { ext.compileSdk = 36 }
+    }
+    if (sp.state.executed) { forceSdk() } else { sp.afterEvaluate { forceSdk() } }
+}
+GRV
+    fi
+  done
   M=android/app/src/main/AndroidManifest.xml
   sed -i "s/android:label=\"cloudstorage\"/android:label=\"$APP_NAME\"/" "$M"
   for f in android/app/build.gradle.kts android/app/build.gradle; do
