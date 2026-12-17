@@ -27,7 +27,7 @@ jobs:
           mkdir -p site && cp remote-config/profile.json site/profile.json
           go run ./tools/profilesign sign site/profile.json
       - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with: { path: site }
       - id: deploy
         uses: actions/deploy-pages@v4
