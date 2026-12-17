@@ -169,7 +169,7 @@ func rcCatalogForget(ctx context.Context, in rc.Params) (rc.Params, error) {
 // It is stored in the vault like any other file (so rclone crypt encrypts its
 // name and contents with the user's key) and cached, bounded, on this device.
 
-const thumbCacheBudget = 150 << 20
+const thumbCacheBudget = 80 << 20
 
 var thumbSem = make(chan struct{}, 4)
 
@@ -342,3 +342,27 @@ func (s *Server) handleThumb(w http.ResponseWriter, r *http.Request) {
 }
 
 var _ = fs.ErrorObjectNotFound
+
+// thumbCacheBytes reports the on-device preview cache size.
+func thumbCacheBytes() int64 {
+	var total int64
+	ents, err := os.ReadDir(filepath.Join(e.dataDir, "thumbs"))
+	if err != nil {
+		return 0
+	}
+	for _, en := range ents {
+		if info, err := en.Info(); err == nil && !en.IsDir() {
+			total += info.Size()
+		}
+	}
+	return total
+}
+
+func rcCacheInfo(ctx context.Context, in rc.Params) (rc.Params, error) {
+	return ok("thumbBytes", thumbCacheBytes()), nil
+}
+
+func rcCacheClear(ctx context.Context, in rc.Params) (rc.Params, error) {
+	clearThumbCache()
+	return ok(), nil
+}

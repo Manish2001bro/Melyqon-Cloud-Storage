@@ -6,11 +6,11 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
-import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart';
 
 import '../app_state.dart';
+import '../downloader.dart';
 import '../library.dart';
 import '../thumbnailer.dart';
 
@@ -30,6 +30,12 @@ class _UpItem {
   int done = 0, size = 0;
   String state = 'queued';
   String? error;
+}
+
+class _DlItem {
+  _DlItem(this.name);
+  final String name;
+  int done = 0, total = 0;
 }
 
 enum _DupChoice { skip, anyway, cancel }
@@ -53,6 +59,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
   late final Library lib;
   late final TabController tabs;
   final Map<String, _UpItem> ups = {};
+  final Map<String, _DlItem> dls = {};
   Timer? _poll;
   int _epoch = 0;
 
@@ -158,6 +165,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
       chk = await s.core.rpc('melyqon/upload/check', {'files': req});
     } catch (e) {
       _snack('Could not check files: $e');
+      _cleanPickerCache();
       s.sessionCheck();
       return;
     }
@@ -182,6 +190,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
     final skipped = results.where((r) => !go.contains(r)).toList();
     if (temp) for (final r in skipped) { _rm(r['src'] as String); }
     if (go.isEmpty) {
+      _cleanPickerCache();
       _snack(dups.length == results.length
           ? 'Already uploaded. Nothing was sent, so no data used.'
           : 'Nothing to upload.');
@@ -204,6 +213,12 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
     }
     setState(() {});
     _startPolling();
+  }
+
+  // file_picker keeps a full copy of every picked file in the app cache.
+  void _cleanPickerCache() {
+    if (!s.core.isMobile) return;
+    FilePicker.platform.clearTemporaryFiles().catchError((_) => null);
   }
 
   void _rm(String path) {
@@ -277,6 +292,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
         _poll?.cancel();
         _poll = null;
         if (finished.isNotEmpty) _reloadAll();
+        _cleanPickerCache();
       }
       if (mounted) setState(() {});
     } catch (_) {
@@ -353,18 +369,52 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
 
   Future<void> _download(String path) async {
     final name = p.posix.basename(path);
+    if (Downloader.supported) return _downloadAndroid(path, name);
+    // Desktop: the Downloads folder. iPhone: the app's Documents folder, which
+    // appears in Files > On My iPhone > Melyqon Cloud Storage.
     final dir = s.core.isMobile
         ? await getApplicationDocumentsDirectory()
         : (await getDownloadsDirectory()) ?? await getApplicationDocumentsDirectory();
-    final dest = p.join(dir.path, name);
     await _job(
       'operations/copyfile',
       {'srcFs': _vault, 'srcRemote': path, 'dstFs': dir.path, 'dstRemote': name},
       'Downloading $name',
-      whenDone: () {
-        if (s.core.isMobile) Share.shareXFiles([XFile(dest)]);
-      },
+      whenDone: () => _snack(Platform.isIOS
+          ? 'Saved in Files > On My iPhone > Melyqon Cloud Storage'
+          : 'Saved to ${dir.path}'),
     );
+  }
+
+  // Android: stream the decrypted file straight into the phone's public
+  // Downloads/Melyqon folder. No copy is kept inside the app's own storage.
+  Future<void> _downloadAndroid(String path, String name) async {
+    final id = DateTime.now().microsecondsSinceEpoch.toString();
+    final item = _DlItem(name);
+    dls[id] = item;
+    setState(() {});
+    try {
+      final uri = await Downloader.saveToDownloads(
+        id: id,
+        url: s.core.streamUrl(path, download: true),
+        name: name,
+        onProgress: (d, t) {
+          item.done = d;
+          item.total = t;
+          if (mounted) setState(() {});
+        },
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text('Saved to Downloads/Melyqon/$name'),
+        action: SnackBarAction(label: 'Open', onPressed: () => Downloader.open(uri, name)),
+      ));
+    } catch (e) {
+      _snack('Download failed: $e');
+      s.sessionCheck();
+    } finally {
+      dls.remove(id);
+      if (mounted) setState(() {});
+    }
   }
 
   Future<void> _openFile(String path) async {
@@ -472,6 +522,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
             trailing: TextButton(onPressed: s.unmount, child: const Text('Eject')),
           ),
         if (ups.isNotEmpty) _uploadPanel(),
+        if (dls.isNotEmpty) _downloadPanel(),
         Expanded(child: _folderMode ? _folderList() : _libraryView()),
       ]),
     );
@@ -500,6 +551,23 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
                 onPressed: () => s.core.rpc('melyqon/upload/cancel', {'id': u.id}),
               ),
             ),
+        ]),
+      ),
+    );
+  }
+
+  Widget _downloadPanel() {
+    return Card(
+      margin: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          for (final d in dls.values) ...[
+            Text('Downloading ${d.name}  ·  ${d.total > 0 ? '${_size(d.done)} of ${_size(d.total)}' : _size(d.done)}',
+                maxLines: 1, overflow: TextOverflow.ellipsis),
+            const SizedBox(height: 6),
+            LinearProgressIndicator(value: d.total > 0 ? d.done / d.total : null),
+          ],
         ]),
       ),
     );
@@ -721,6 +789,8 @@ class _SettingsState extends State<_Settings> {
               const Padding(padding: EdgeInsets.only(left: 16), child: Text('Cache changes apply the next time the drive is mounted.', style: TextStyle(fontSize: 12))),
               const Divider(),
             ],
+            _StorageSection(state: s),
+            const Divider(),
             SwitchListTile(
               title: const Text('Remember on this device'),
               subtitle: const Text('Keeps the unlock key in the OS secure store'),
@@ -791,5 +861,122 @@ class _PlayerState extends State<_Player> {
       ),
       bottomNavigationBar: c.value.isInitialized ? VideoProgressIndicator(c, allowScrubbing: true) : null,
     );
+  }
+}
+
+
+String _fmt(int b) {
+  const u = ['B', 'KB', 'MB', 'GB'];
+  double v = b.toDouble();
+  int i = 0;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return '${v.toStringAsFixed(i == 0 ? 0 : 1)} ${u[i]}';
+}
+
+Future<int> _dirSize(Directory d, {bool topFilesOnly = false}) async {
+  var total = 0;
+  try {
+    await for (final e in d.list(recursive: !topFilesOnly, followLinks: false)) {
+      if (e is File) {
+        try {
+          total += await e.length();
+        } catch (_) {}
+      }
+    }
+  } catch (_) {}
+  return total;
+}
+
+Future<void> _emptyDir(Directory d, {bool topFilesOnly = false}) async {
+  try {
+    await for (final e in d.list(followLinks: false)) {
+      try {
+        if (e is File) {
+          await e.delete();
+        } else if (!topFilesOnly && e is Directory) {
+          await e.delete(recursive: true);
+        }
+      } catch (_) {}
+    }
+  } catch (_) {}
+}
+
+/// Shows how much space the app uses and lets the user free it.
+class _StorageSection extends StatefulWidget {
+  const _StorageSection({required this.state});
+  final AppState state;
+  @override
+  State<_StorageSection> createState() => _StorageSectionState();
+}
+
+class _StorageSectionState extends State<_StorageSection> {
+  int temp = 0, thumbs = 0, old = 0;
+  bool busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _measure();
+  }
+
+  Future<void> _measure() async {
+    final t = await _dirSize(await getTemporaryDirectory());
+    final o = widget.state.core.isMobile
+        ? await _dirSize(await getApplicationDocumentsDirectory(), topFilesOnly: true)
+        : 0;
+    var th = 0;
+    try {
+      final r = await widget.state.core.rpc('melyqon/cache/info');
+      th = (r['thumbBytes'] as num?)?.toInt() ?? 0;
+    } catch (_) {}
+    if (mounted) setState(() { temp = t; thumbs = th; old = o; });
+  }
+
+  Future<void> _clearCache() async {
+    setState(() => busy = true);
+    try {
+      await FilePicker.platform.clearTemporaryFiles();
+    } catch (_) {}
+    await _emptyDir(await getTemporaryDirectory());
+    try {
+      await widget.state.core.rpc('melyqon/cache/clear');
+    } catch (_) {}
+    PaintingBinding.instance.imageCache.clear();
+    await _measure();
+    if (mounted) setState(() => busy = false);
+  }
+
+  Future<void> _deleteOld() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text('Delete old in-app downloads?'),
+        content: Text('Frees ${_fmt(old)}. Older versions saved downloads inside the app. '
+            'New downloads go to your phone\'s Downloads folder.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Delete')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await _emptyDir(await getApplicationDocumentsDirectory(), topFilesOnly: true);
+    await _measure();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      ListTile(
+        contentPadding: EdgeInsets.zero,
+        title: const Text('Storage used by the app'),
+        subtitle: Text('Temporary files ${_fmt(temp)}  ·  Previews ${_fmt(thumbs)}'
+            '${old > 0 ? '  ·  Old downloads ${_fmt(old)}' : ''}'),
+      ),
+      Wrap(spacing: 8, children: [
+        OutlinedButton(onPressed: busy ? null : _clearCache, child: Text(busy ? 'Clearing…' : 'Clear cache')),
+        if (old > 0) OutlinedButton(onPressed: _deleteOld, child: const Text('Delete old downloads')),
+      ]),
+    ]);
   }
 }

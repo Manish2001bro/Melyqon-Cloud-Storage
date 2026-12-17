@@ -114,3 +114,22 @@ on the device, after decryption, which is also what keeps them zero-knowledge.
 Limits: previews for desktop videos are not generated (no portable frame
 extractor); desktop silent refresh needs the Chromium-family browser used for
 sign-in; the library index lives in memory (fine to ~100k files).
+
+## v1.2: storage hygiene and real downloads
+
+* **Downloads (Android)** stream from the engine straight into the public
+  `Downloads/Melyqon` folder through MediaStore, with no scratch copy and no
+  share sheet; the app's own "Data" does not grow. Android 8/9 (no scoped
+  storage) fall back to the app's external Downloads folder. iPhone saves to the
+  app's Documents folder, which is exposed in Files > On My iPhone. Desktop uses
+  the Downloads folder.
+* **Cache.** `file_picker` copies every picked file into the app cache; that
+  cache is now cleared on start, after each upload batch, after a skipped or
+  cancelled pick, and on demand. The decrypted-preview cache is capped at 80 MB
+  (LRU) and wiped when the vault locks. Settings > Storage shows the sizes,
+  clears the cache, and removes downloads that older versions stored in the app.
+* **Known limit.** A picked file is still copied once into the cache until its
+  upload finishes (the picker API offers no zero-copy path). Uploading very many
+  large videos at once therefore needs that much free space temporarily. A
+  native, copy-free picker that streams content URIs into the engine is the next
+  step for large batches.

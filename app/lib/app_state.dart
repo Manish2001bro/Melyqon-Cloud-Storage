@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 
@@ -30,6 +31,12 @@ class AppState extends ChangeNotifier {
     try {
       prefs = await Prefs.load();
       await core.start();
+      if (core.isMobile) {
+        // Leftover copies of picked files from an interrupted session.
+        try {
+          await FilePicker.platform.clearTemporaryFiles();
+        } catch (_) {}
+      }
       await _syncState();
       final cookie = await secure.cookie;
       if (cookie == null) return _go(Phase.needLogin);

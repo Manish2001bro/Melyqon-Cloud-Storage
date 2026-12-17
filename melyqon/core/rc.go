@@ -61,6 +61,8 @@ func registerRC() {
 	add("catalog/move", "Record a rename", rcCatalogMove)
 	add("catalog/forget", "Record a delete", rcCatalogForget)
 	add("thumb/put", "Store an encrypted thumbnail", rcThumbPut)
+	add("cache/info", "Size of the on-device preview cache", rcCacheInfo)
+	add("cache/clear", "Empty the on-device preview cache", rcCacheClear)
 	add("mount/start", "Mount the vault as a drive (desktop)", rcMountStart)
 	add("mount/stop", "Unmount", rcMountStop)
 }

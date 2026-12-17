@@ -295,6 +295,9 @@ func TestUploadDedupLibraryThumbs(t *testing.T) {
 	if code, b := get("/thumb?id=" + id); code != 200 || !bytes.Equal(b, jpeg) {
 		t.Fatalf("thumb get: %d %q", code, b)
 	}
+	if info := rpc("melyqon/cache/info", map[string]any{}); info["thumbBytes"].(float64) != float64(len(jpeg)) {
+		t.Fatalf("cache info wrong: %v", info)
+	}
 	_ = os.Remove(thumbCachePath(id)) // force a decrypting fetch from the vault
 	if code, b := get("/thumb?id=" + id); code != 200 || !bytes.Equal(b, jpeg) {
 		t.Fatalf("thumb refetch: %d %q", code, b)
@@ -316,6 +319,11 @@ func TestUploadDedupLibraryThumbs(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("library does not report the thumbnail id")
+	}
+
+	rpc("melyqon/cache/clear", map[string]any{})
+	if info := rpc("melyqon/cache/info", map[string]any{}); info["thumbBytes"].(float64) != 0 {
+		t.Fatalf("cache not cleared: %v", info)
 	}
 
 	// catalog survives lock/unlock (sealed on disk)

@@ -73,6 +73,10 @@ ios)
   /usr/libexec/PlistBuddy -c "Set :CFBundleName $APP_NAME" "$PL" || true
   /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity dict" "$PL" 2>/dev/null || true
   /usr/libexec/PlistBuddy -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$PL" 2>/dev/null || true
+  # Downloads land in the app's Documents folder; these keys show it in the
+  # Files app under On My iPhone > Melyqon Cloud Storage.
+  /usr/libexec/PlistBuddy -c "Add :UIFileSharingEnabled bool true" "$PL" 2>/dev/null || true
+  /usr/libexec/PlistBuddy -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$PL" 2>/dev/null || true
   ;;
 macos)
   sed -i '' -E "s/^PRODUCT_NAME = .*/PRODUCT_NAME = $APP_NAME/" macos/Runner/Configs/AppInfo.xcconfig
