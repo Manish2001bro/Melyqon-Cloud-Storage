@@ -4,19 +4,23 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"io"
 	"net/http"
 	"os"
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fs/rc"
+	"github.com/rclone/rclone/melyqon/vault"
 )
 
 // Category codes returned to the UI.
@@ -67,6 +71,51 @@ func invalidateLibrary() {
 	libMu.Unlock()
 }
 
+const libraryLabel = "library"
+
+func libraryFile() string { return filepath.Join(e.dataDir, "library.mqc") }
+
+// saveLibrary stores the listing sealed with the vault key, so the next start
+// can show the whole drive instantly (it is refreshed in the background).
+func saveLibrary(items []libItem) {
+	e.mu.Lock()
+	dek := append([]byte(nil), e.dek...)
+	e.mu.Unlock()
+	if len(dek) == 0 {
+		return
+	}
+	b, err := json.Marshal(items)
+	if err != nil {
+		return
+	}
+	tmp := libraryFile() + ".tmp"
+	if os.WriteFile(tmp, vault.Seal(dek, libraryLabel, b), 0o600) == nil {
+		_ = os.Rename(tmp, libraryFile())
+	}
+}
+
+func loadLibrary() []libItem {
+	e.mu.Lock()
+	dek := append([]byte(nil), e.dek...)
+	e.mu.Unlock()
+	if len(dek) == 0 {
+		return nil
+	}
+	blob, err := os.ReadFile(libraryFile())
+	if err != nil {
+		return nil
+	}
+	plain, err := vault.Open(dek, libraryLabel, blob)
+	if err != nil {
+		return nil
+	}
+	var items []libItem
+	if json.Unmarshal(plain, &items) != nil {
+		return nil
+	}
+	return items
+}
+
 // melyqon/library/list: every file in the vault, flat, decrypted on-device.
 // Categories and search then need no server and no extra data.
 func rcLibraryList(ctx context.Context, in rc.Params) (rc.Params, error) {
@@ -77,6 +126,17 @@ func rcLibraryList(ctx context.Context, in rc.Params) (rc.Params, error) {
 		items := withThumbs(libCache)
 		libMu.Unlock()
 		return ok2("items", items), nil
+	}
+	// Cold start: answer at once from the sealed snapshot and say it is stale,
+	// so the app shows the drive immediately and then asks for a fresh listing.
+	if !force && libCache == nil {
+		if snap := loadLibrary(); snap != nil {
+			libCache = snap
+			libMu.Unlock()
+			out := ok2("items", withThumbs(snap))
+			out["stale"] = true
+			return out, nil
+		}
 	}
 	libMu.Unlock()
 
@@ -101,6 +161,7 @@ func rcLibraryList(ctx context.Context, in rc.Params) (rc.Params, error) {
 	libCache, libAt = items, time.Now()
 	out := withThumbs(libCache)
 	libMu.Unlock()
+	go saveLibrary(items)
 	return ok2("items", out), nil
 }
 
@@ -243,9 +304,16 @@ func writeThumbCache(id string, data []byte) {
 	if os.MkdirAll(filepath.Dir(p), 0o700) != nil {
 		return
 	}
-	_ = os.WriteFile(p, data, 0o600)
-	trimThumbCache()
+	if os.WriteFile(p, data, 0o600) != nil {
+		return
+	}
+	// Only walk the directory when the running total says we may be over budget.
+	if thumbApprox.Add(int64(len(data))) > thumbCacheBudget {
+		trimThumbCache()
+	}
 }
+
+var thumbApprox atomic.Int64
 
 var trimMu sync.Mutex
 
@@ -275,6 +343,7 @@ func trimThumbCache() {
 		all = append(all, fi{filepath.Join(dir, en.Name()), info.Size(), info.ModTime()})
 		total += info.Size()
 	}
+	thumbApprox.Store(total)
 	if total <= thumbCacheBudget {
 		return
 	}
@@ -287,9 +356,13 @@ func trimThumbCache() {
 			total -= f.s
 		}
 	}
+	thumbApprox.Store(total)
 }
 
-func clearThumbCache() { _ = os.RemoveAll(filepath.Join(e.dataDir, "thumbs")) }
+func clearThumbCache() {
+	_ = os.RemoveAll(filepath.Join(e.dataDir, "thumbs"))
+	thumbApprox.Store(0)
+}
 
 func (s *Server) handleThumb(w http.ResponseWriter, r *http.Request) {
 	if !s.authed(r) {
@@ -304,10 +377,16 @@ func (s *Server) handleThumb(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("Cache-Control", "private, max-age=86400")
 	cp := thumbCachePath(id)
-	if b, err := os.ReadFile(cp); err == nil {
-		now := time.Now()
-		_ = os.Chtimes(cp, now, now) // LRU touch
-		_, _ = w.Write(b)
+	if f, err := os.Open(cp); err == nil {
+		defer func() { _ = f.Close() }()
+		if st, err := f.Stat(); err == nil {
+			w.Header().Set("Content-Length", strconv.FormatInt(st.Size(), 10))
+			if time.Since(st.ModTime()) > time.Hour { // LRU touch, but not on every scroll
+				now := time.Now()
+				_ = os.Chtimes(cp, now, now)
+			}
+		}
+		_, _ = io.Copy(w, f)
 		return
 	}
 	select {

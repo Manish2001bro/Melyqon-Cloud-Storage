@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'package:path/path.dart' as p;
 
 /// Android: streams a file from the engine straight into the public
 /// Downloads/Melyqon folder (no copy inside the app's own storage).
@@ -45,6 +46,56 @@ class Downloader {
       return await _chan.invokeMethod<bool>('openUri', {'uri': uri, 'name': name}) ?? false;
     } catch (_) {
       return false;
+    }
+  }
+
+  /// Desktop / iPhone: stream the decrypted file over the engine's parallel
+  /// download path into [destDir]. Written as ".part" and renamed when whole,
+  /// so a cancelled or failed download never leaves a broken file behind.
+  static Future<String> saveToFile({
+    required String url,
+    required String destDir,
+    required String name,
+    void Function(int done, int total)? onProgress,
+  }) async {
+    await Directory(destDir).create(recursive: true);
+    var target = File(p.join(destDir, name));
+    for (var n = 1; await target.exists(); n++) {
+      target = File(p.join(destDir, '${p.basenameWithoutExtension(name)} ($n)${p.extension(name)}'));
+    }
+    final part = File('${target.path}.part');
+    final client = HttpClient();
+    try {
+      final resp = await (await client.getUrl(Uri.parse(url))).close();
+      if (resp.statusCode >= 400) throw Exception('Server returned ${resp.statusCode}');
+      final total = resp.contentLength;
+      var done = 0;
+      final clock = Stopwatch()..start();
+      var last = 0;
+      final sink = part.openWrite();
+      try {
+        await for (final chunk in resp) {
+          sink.add(chunk);
+          done += chunk.length;
+          if (clock.elapsedMilliseconds - last > 150) {
+            last = clock.elapsedMilliseconds;
+            onProgress?.call(done, total);
+          }
+        }
+        await sink.flush();
+      } finally {
+        await sink.close();
+      }
+      onProgress?.call(done, total);
+      await part.rename(target.path);
+      return target.path;
+    } catch (_) {
+      try {
+        if (await part.exists()) await part.delete();
+      } catch (_) {}
+      rethrow;
+    } finally {
+      client.close(force: true);
     }
   }
 }

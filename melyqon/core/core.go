@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"sync"
 	"time"
 
@@ -69,6 +70,8 @@ type engine struct {
 	dek       []byte
 	streamVFS *vfs.VFS
 	token     string
+
+	uploadThreads int
 }
 
 var e = &engine{session: SessionNone, vaultSt: VaultUnknown}
@@ -78,6 +81,7 @@ type Options struct {
 	DataDir       string // non-secret app data (profile cache, vfs cache)
 	MemoryLimitMB int    // soft Go heap limit; 0 = default (192)
 	Transfers     int    // parallel transfers; 0 = default (4)
+	UploadThreads int    // parallel chunks per upload; 0 = default (8)
 }
 
 // Init prepares the engine. Safe to call once per process.
@@ -89,6 +93,10 @@ func Init(ctx context.Context, o Options) error {
 		return err
 	}
 	e.dataDir = o.DataDir
+	e.uploadThreads = o.UploadThreads
+	if e.uploadThreads <= 0 {
+		e.uploadThreads = 8
+	}
 
 	log.InitLogging()
 	accounting.Start(ctx)
@@ -122,6 +130,7 @@ func Init(ctx context.Context, o Options) error {
 		_, _ = profile.Refresh(rctx, filepath.Join(o.DataDir, "profile"))
 	}()
 
+	go trimThumbCache() // establishes the running size of the preview cache
 	terabox.SetHooks(onAuthFailure, onCookieUpdate)
 	registerRC()
 	return nil
@@ -146,6 +155,9 @@ func onCookieUpdate(_, cookie string) {
 func setSession(ctx context.Context, cookie string) error {
 	config.FileSetValue(rawRemote, "type", "terabox")
 	config.FileSetValue(rawRemote, "cookie", cookie)
+	if e.uploadThreads > 0 {
+		config.FileSetValue(rawRemote, "upload_threads", strconv.Itoa(e.uploadThreads))
+	}
 	cache.Clear()
 	if _, err := fs.NewFs(ctx, rawRemote+":"); err != nil {
 		return err // apiCheckLogin failed: cookie is not a live session
@@ -179,6 +191,7 @@ func activateVault(dek []byte) {
 	config.FileSetValue(vaultRemote, "password", obscure.MustObscure(pw))
 	config.FileSetValue(vaultRemote, "password2", obscure.MustObscure(salt))
 	cache.ClearConfig(vaultRemote)
+	closeCatalog() // a re-unlock must not leak the previous catalog's timers
 	openCatalog(dek)
 	invalidateLibrary()
 
@@ -196,6 +209,9 @@ func lockVault() {
 	closeCatalog()
 	clearThumbCache() // decrypted previews never outlive an unlocked session
 	invalidateLibrary()
+	libMu.Lock()
+	libCache = nil // the sealed snapshot on disk stays; memory does not
+	libMu.Unlock()
 	e.mu.Lock()
 	for i := range e.dek {
 		e.dek[i] = 0

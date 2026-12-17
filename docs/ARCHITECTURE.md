@@ -133,3 +133,34 @@ sign-in; the library index lives in memory (fine to ~100k files).
   large videos at once therefore needs that much free space temporarily. A
   native, copy-free picker that streams content URIs into the engine is the next
   step for large batches.
+
+## v1.3: speed pass
+
+* **Downloads and seeking** go through `prefetchReader` (melyqon/core/fetch.go):
+  ranged chunks fetched over several connections ahead of the reader, returned
+  in order, retried, with the object re-resolved once if the download link
+  expired. Whole-file downloads open 8 connections from the first byte (2 MB
+  chunks); video/seek reads start gentle and ramp up so a player or the
+  Android provider never over-fetches. In a simulation of a host that limits
+  each connection to 3 MB/s, an 8 MB file goes from 2.9 to 11 MB/s (3.8x); the
+  gain grows with file size. Real gains depend on how TeraBox throttles you.
+* **Uploads**: 8 parallel chunks per file on desktop, 6 on mobile (was 5);
+  weighted scheduling runs up to 6 small files or 2 large ones at once, because
+  small files are latency-bound; the duplicate check lists each destination
+  folder once instead of one API call per file.
+* **Render**: the app no longer rebuilds every screen every few seconds (it
+  notified listeners on each idle poll); upload/download progress repaints only
+  its two cards, not the grid; whole-drive listings are decoded and parsed in a
+  background isolate and filters are memoised.
+* **Instant feel**: the drive listing is kept as an encrypted on-device
+  snapshot, so a cold start shows every file at once and refreshes behind the
+  scenes; opening a folder renders from the in-memory index and then reconciles
+  with the network listing.
+* **Footprint**: Android builds arm64 only by default (about half the APK; set
+  repository variable `MELYQON_ANDROID_32BIT=true` for old 32-bit phones);
+  unused `share_plus` removed; preview cache capped at 80 MB with an O(1) size
+  counter instead of a directory walk per write.
+* **Bugs fixed**: thumbnails could be deleted before they were generated;
+  concurrent library refreshes could be dropped; re-unlock leaked the previous
+  catalog; "old downloads" cleanup could have offered to delete iPhone
+  downloads; a data race in the new reader (found by the race detector).

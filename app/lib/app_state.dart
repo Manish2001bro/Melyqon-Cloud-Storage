@@ -63,7 +63,11 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _syncState() async {
+  String _snap = '';
+
+  /// Reads the engine state. Returns true only when something the UI shows has
+  /// changed, so an idle app does not rebuild its screens every few seconds.
+  Future<bool> _syncState() async {
     final s = await core.rpc('melyqon/state');
     loginUrl = (s['loginUrl'] as String?) ?? loginUrl;
     notice = (s['notice'] as String?)?.isEmpty ?? true ? null : s['notice'] as String;
@@ -77,9 +81,15 @@ class AppState extends ChangeNotifier {
       if (ex['ok'] == true) await secure.setCookie(ex['cookie'] as String);
     }
     _cookieRev = rev;
+    var recovered = false;
     if (phase == Phase.ready && s['session'] == 'expired') {
+      recovered = true;
       await _recoverSession();
     }
+    final snap = '${s['session']}|${s['vault']}|${mounts.join(',')}|$notice|$mountSupported';
+    final changed = recovered || snap != _snap;
+    _snap = snap;
+    return changed;
   }
 
   // ---- sign in ----------------------------------------------------------
@@ -193,8 +203,7 @@ class AppState extends ChangeNotifier {
     _poll?.cancel();
     _poll = Timer.periodic(const Duration(seconds: 4), (_) async {
       try {
-        await _syncState();
-        notifyListeners();
+        if (await _syncState()) notifyListeners();
       } catch (_) {}
     });
     if (mountSupported && prefs.autoMount && mounts.isEmpty) {
@@ -251,8 +260,7 @@ class AppState extends ChangeNotifier {
   /// instead of waiting for the next poll.
   Future<void> sessionCheck() async {
     try {
-      await _syncState();
-      notifyListeners();
+      if (await _syncState()) notifyListeners();
     } catch (_) {}
   }
 

@@ -60,6 +60,10 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
   late final TabController tabs;
   final Map<String, _UpItem> ups = {};
   final Map<String, _DlItem> dls = {};
+  // Upload/download progress changes many times a second. It repaints only
+  // the two progress cards, never the (possibly huge) grid or list below.
+  final ValueNotifier<int> tick = ValueNotifier<int>(0);
+  int _thumbWork = 0; // thumbnails being generated right now
   Timer? _poll;
   int _epoch = 0;
 
@@ -84,6 +88,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
     s.removeListener(_onApp);
     _poll?.cancel();
     tabs.dispose();
+    tick.dispose();
     q.dispose();
     lib.dispose();
     super.dispose();
@@ -106,7 +111,25 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
   // ---- folder browser --------------------------------------------------------
 
   Future<void> _load() async {
-    setState(() { loading = true; error = null; });
+    // 1) Instant: show the folder straight from the in-memory index.
+    final hadIndex = lib.loaded;
+    if (hadIndex) {
+      final v = lib.folderView(cwd);
+      items = [
+        for (final f in v.folders)
+          if (!(cwd.isEmpty && f.startsWith('.melyqon'))) Entry(f, p.posix.join(cwd, f), 0, true),
+        for (final f in v.files) Entry(f.name, f.path, f.size, false),
+      ];
+      error = null;
+      loading = false;
+    } else {
+      loading = true;
+      error = null;
+    }
+    if (mounted) setState(() {});
+
+    // 2) Truth: the real listing (also shows empty folders). On failure the
+    //    instant view stays rather than turning into an error page.
     try {
       final r = await s.core.rpc('operations/list', {'fs': _vault, 'remote': cwd});
       final list = (r['list'] as List? ?? []).cast<Map<String, dynamic>>();
@@ -118,9 +141,12 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
           if (a.isDir != b.isDir) return a.isDir ? -1 : 1;
           return a.name.toLowerCase().compareTo(b.name.toLowerCase());
         });
+      error = null;
     } catch (e) {
-      items = [];
-      if (!e.toString().contains('not found')) error = e.toString();
+      if (!hadIndex) {
+        items = [];
+        if (!e.toString().contains('not found')) error = e.toString();
+      }
       s.sessionCheck(); // start silent recovery right away if the session died
     }
     if (mounted) setState(() => loading = false);
@@ -211,7 +237,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
         _snack('Upload failed to start: $e');
       }
     }
-    setState(() {});
+    tick.value++;
     _startPolling();
   }
 
@@ -282,9 +308,10 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
         u.error = j['error'] as String?;
         if (u.state == 'done' || u.state == 'failed' || u.state == 'canceled') {
           finished.add(u.id);
-          if (u.state == 'done') await _afterUpload(u, j['hash'] as String?);
           if (u.state == 'failed') _snack('${u.name}: ${u.error ?? 'upload failed'}');
-          if (u.temp) _rm(u.src);
+          // Thumbnail first (it needs the local file), then delete the copy.
+          // Runs beside the poll loop so progress of other files never stalls.
+          unawaited(_finishItem(u, u.state == 'done' ? j['hash'] as String? : null));
         }
       }
       for (final id in finished) { ups.remove(id); }
@@ -292,9 +319,8 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
         _poll?.cancel();
         _poll = null;
         if (finished.isNotEmpty) _reloadAll();
-        _cleanPickerCache();
       }
-      if (mounted) setState(() {});
+      tick.value++;
     } catch (_) {
       s.sessionCheck();
     } finally {
@@ -303,13 +329,32 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
   }
 
   // Encrypted ~15 KB preview, made on this device while the original is here.
-  Future<void> _afterUpload(_UpItem u, String? hash) async {
-    if (hash == null || hash.length < 32) return;
-    final bytes = await Thumbnailer.make(u.src);
-    if (bytes == null) return;
+  Future<void> _finishItem(_UpItem u, String? hash) async {
     try {
-      await s.core.rpc('melyqon/thumb/put', {'id': hash.substring(0, 32), 'data': base64Encode(bytes)});
-    } catch (_) {}
+      if (hash != null && hash.length >= 32) {
+        // at most two thumbnails at a time: keeps RAM and the UI thread calm
+        while (_thumbWork >= 2) {
+          await Future<void>.delayed(const Duration(milliseconds: 120));
+        }
+        _thumbWork++;
+        try {
+          final bytes = await Thumbnailer.make(u.src);
+          if (bytes != null) {
+            await s.core.rpc('melyqon/thumb/put', {'id': hash.substring(0, 32), 'data': base64Encode(bytes)});
+          }
+        } finally {
+          _thumbWork--;
+        }
+      }
+    } catch (_) {
+      // a missing preview is never fatal
+    } finally {
+      if (u.temp) _rm(u.src);
+      if (ups.isEmpty && _thumbWork == 0) {
+        _cleanPickerCache();
+        lib.refresh(); // pick up the freshly stored previews (cheap: cached listing)
+      }
+    }
   }
 
   // ---- file actions ----------------------------------------------------------
@@ -375,14 +420,29 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
     final dir = s.core.isMobile
         ? await getApplicationDocumentsDirectory()
         : (await getDownloadsDirectory()) ?? await getApplicationDocumentsDirectory();
-    await _job(
-      'operations/copyfile',
-      {'srcFs': _vault, 'srcRemote': path, 'dstFs': dir.path, 'dstRemote': name},
-      'Downloading $name',
-      whenDone: () => _snack(Platform.isIOS
-          ? 'Saved in Files > On My iPhone > Melyqon Cloud Storage'
-          : 'Saved to ${dir.path}'),
-    );
+    final id = DateTime.now().microsecondsSinceEpoch.toString();
+    final item = _DlItem(name);
+    dls[id] = item;
+    tick.value++;
+    try {
+      final saved = await Downloader.saveToFile(
+        url: s.core.streamUrl(path, download: true),
+        destDir: dir.path,
+        name: name,
+        onProgress: (d, t) {
+          item.done = d;
+          item.total = t;
+          tick.value++;
+        },
+      );
+      _snack(Platform.isIOS ? 'Saved in Files > On My iPhone > Melyqon Cloud Storage' : 'Saved to $saved');
+    } catch (e) {
+      _snack('Download failed: $e');
+      s.sessionCheck();
+    } finally {
+      dls.remove(id);
+      tick.value++;
+    }
   }
 
   // Android: stream the decrypted file straight into the phone's public
@@ -391,7 +451,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
     final id = DateTime.now().microsecondsSinceEpoch.toString();
     final item = _DlItem(name);
     dls[id] = item;
-    setState(() {});
+    tick.value++;
     try {
       final uri = await Downloader.saveToDownloads(
         id: id,
@@ -400,7 +460,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
         onProgress: (d, t) {
           item.done = d;
           item.total = t;
-          if (mounted) setState(() {});
+          tick.value++;
         },
       );
       if (!mounted) return;
@@ -413,7 +473,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
       s.sessionCheck();
     } finally {
       dls.remove(id);
-      if (mounted) setState(() {});
+      tick.value++;
     }
   }
 
@@ -521,8 +581,13 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
             title: Text('Mounted as ${s.mounts.first}'),
             trailing: TextButton(onPressed: s.unmount, child: const Text('Eject')),
           ),
-        if (ups.isNotEmpty) _uploadPanel(),
-        if (dls.isNotEmpty) _downloadPanel(),
+        ValueListenableBuilder<int>(
+          valueListenable: tick,
+          builder: (_, __, ___) => Column(children: [
+            if (ups.isNotEmpty) _uploadPanel(),
+            if (dls.isNotEmpty) _downloadPanel(),
+          ]),
+        ),
         Expanded(child: _folderMode ? _folderList() : _libraryView()),
       ]),
     );
@@ -921,7 +986,7 @@ class _StorageSectionState extends State<_StorageSection> {
 
   Future<void> _measure() async {
     final t = await _dirSize(await getTemporaryDirectory());
-    final o = widget.state.core.isMobile
+    final o = Downloader.supported
         ? await _dirSize(await getApplicationDocumentsDirectory(), topFilesOnly: true)
         : 0;
     var th = 0;

@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as p;
@@ -21,6 +23,9 @@ class CoreException implements Exception {
 /// HTTP interface, so the UI has a single client.
 class CoreClient {
   static const _chan = MethodChannel('com.melyqon.cloudstorage/core');
+
+  // One keep-alive client: no new TCP connection for every poll or request.
+  final http.Client _http = http.Client();
 
   late String _addr;
   late String _token;
@@ -67,25 +72,37 @@ class CoreClient {
     }
   }
 
-  Future<Map<String, dynamic>> rpc(String method,
-      [Map<String, dynamic>? body]) async {
-    final r = await http.post(
+  Future<http.Response> _post(String method, Map<String, dynamic>? body) {
+    return _http.post(
       Uri.parse('http://$_addr/rpc/$method'),
-      headers: {
-        'Authorization': 'Bearer $_token',
-        'Content-Type': 'application/json'
-      },
+      headers: {'Authorization': 'Bearer $_token', 'Content-Type': 'application/json'},
       body: jsonEncode(body ?? {}),
     );
-    final text = utf8.decode(r.bodyBytes);
+  }
+
+  Future<Map<String, dynamic>> rpc(String method, [Map<String, dynamic>? body]) async {
+    final r = await _post(method, body);
     Map<String, dynamic> j = {};
     try {
-      j = jsonDecode(text) as Map<String, dynamic>;
+      // Large replies (a whole-drive listing) are decoded off the UI thread.
+      j = r.bodyBytes.length > 64 * 1024
+          ? await compute(_decodeJson, r.bodyBytes)
+          : (jsonDecode(utf8.decode(r.bodyBytes)) as Map<String, dynamic>);
     } catch (_) {}
     if (r.statusCode >= 400) {
       throw CoreException(j['error']?.toString() ?? 'HTTP ${r.statusCode}');
     }
     return j;
+  }
+
+  /// Like [rpc] for replies that are expensive to turn into objects: the raw
+  /// body is handed to [parse], which runs in a background isolate.
+  Future<T> rpcParsed<T>(String method, Map<String, dynamic>? body, T Function(Uint8List) parse) async {
+    final r = await _post(method, body);
+    if (r.statusCode >= 400) {
+      throw CoreException('HTTP ${r.statusCode}');
+    }
+    return compute(parse, r.bodyBytes);
   }
 
   /// Authenticated URL of an encrypted thumbnail (decrypted by the engine).
@@ -100,3 +117,6 @@ class CoreClient {
         if (download) 'dl': '1',
       }).toString();
 }
+
+Map<String, dynamic> _decodeJson(Uint8List bytes) =>
+    jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;

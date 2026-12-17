@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/librclone/librclone"
 )
@@ -198,12 +199,26 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "is a directory", http.StatusBadRequest)
 		return
 	}
-	h, err := v.Open(p)
-	if err != nil {
-		http.Error(w, "open failed", http.StatusInternalServerError)
+	// The directory cache already holds the remote object (with its download
+	// link), so there is no extra lookup before the first byte.
+	obj, isObj := node.DirEntry().(fs.Object)
+	if !isObj {
+		http.Error(w, "not a file", http.StatusBadRequest)
 		return
 	}
-	defer func() { _ = h.Close() }()
+	vf, _ := VaultFs(r.Context())
+	refresh := func() (fs.Object, error) {
+		if vf == nil {
+			return nil, errors.New("locked")
+		}
+		return vf.NewObject(context.Background(), p)
+	}
+	prof := streamProfile()
+	if r.URL.Query().Get("dl") == "1" && r.Header.Get("Range") == "" {
+		prof = downloadProfile() // a whole-file download: read ahead hard
+	}
+	rd := newPrefetchReader(r.Context(), obj, refresh, prof)
+	defer func() { _ = rd.Close() }()
 
 	ctype := mime.TypeByExtension(path.Ext(p))
 	if ctype == "" {
@@ -215,7 +230,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("dl") == "1" {
 		w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+url.PathEscape(path.Base(p)))
 	}
-	http.ServeContent(w, r, path.Base(p), node.ModTime(), io.NewSectionReader(h, 0, node.Size()))
+	http.ServeContent(w, r, path.Base(p), node.ModTime(), rd)
 }
 
 // handleUpload streams the request body straight into the encrypted vault

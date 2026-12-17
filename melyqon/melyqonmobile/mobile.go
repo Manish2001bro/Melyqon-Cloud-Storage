@@ -33,7 +33,7 @@ func Start(dataDir string, version string) (string, error) {
 		core.Version = version
 		var ctx context.Context
 		ctx, cancel = context.WithCancel(context.Background())
-		if err := core.Init(ctx, core.Options{DataDir: dataDir, MemoryLimitMB: 96, Transfers: 2}); err != nil {
+		if err := core.Init(ctx, core.Options{DataDir: dataDir, MemoryLimitMB: 160, Transfers: 2, UploadThreads: 6}); err != nil {
 			cancel()
 			return "", err
 		}

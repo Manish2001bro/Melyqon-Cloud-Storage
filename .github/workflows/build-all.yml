@@ -137,7 +137,13 @@ jobs:
           gomobile init
           go mod download golang.org/x/mobile
           mkdir -p app/packages/melyqon_core/android/libs
-          gomobile bind -v -target=android/arm64,android/arm -androidapi 26 -trimpath \
+          # arm64 only by default: every phone from ~2019 on, and it roughly halves
+          # the APK. Set repository variable MELYQON_ANDROID_32BIT=true to also
+          # support old 32-bit (armeabi-v7a) phones.
+          TARGETS="android/arm64"; PLAT="android-arm64"
+          if [ "${{ vars.MELYQON_ANDROID_32BIT }}" = "true" ]; then TARGETS="android/arm64,android/arm"; PLAT="android-arm64,android-arm"; fi
+          echo "PLAT=$PLAT" >> "$GITHUB_ENV"
+          gomobile bind -v -target=$TARGETS -androidapi 26 -trimpath \
             -ldflags "-s -w -buildid= -X github.com/rclone/rclone/melyqon/profile.PublicKey=${PROFILE_PUBKEY} -X github.com/rclone/rclone/melyqon/profile.URL=${PROFILE_URL}" \
             -o app/packages/melyqon_core/android/libs/melyqon.aar ./melyqon/melyqonmobile
           ls -l app/packages/melyqon_core/android/libs
@@ -146,7 +152,7 @@ jobs:
       - name: Build APK
         working-directory: app
         run: |
-          flutter build apk --release --target-platform android-arm64,android-arm
+          flutter build apk --release --target-platform "$PLAT" --split-debug-info=build/symbols
           cp build/app/outputs/flutter-apk/app-release.apk ../Melyqon-Cloud-Storage.apk
       - uses: actions/upload-artifact@v4
         with: { name: Melyqon-Cloud-Storage.apk, path: Melyqon-Cloud-Storage.apk, if-no-files-found: error }

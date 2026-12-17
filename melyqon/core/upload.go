@@ -18,6 +18,7 @@ import (
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fs/rc"
+	"golang.org/x/sync/semaphore"
 )
 
 // Upload job states.
@@ -45,8 +46,11 @@ type uploadJob struct {
 var (
 	jobsMu sync.Mutex
 	jobs   = map[string]*uploadJob{}
-	// at most 2 uploads at once: friendlier to phones and to TeraBox limits
-	upSem = make(chan struct{}, 2)
+	// Weighted scheduling: a big file (which already uploads 5+ chunks in
+	// parallel) takes half the capacity, a small file one sixth. So 2 large
+	// uploads or 6 small ones run at once: small files are latency-bound and
+	// gain most from running side by side.
+	upSem = semaphore.NewWeighted(6)
 )
 
 func newID() string {
@@ -116,6 +120,24 @@ func rcUploadCheck(ctx context.Context, in rc.Params) (rc.Params, error) {
 		return fail("locked", err.Error()), nil
 	}
 	c := getCatalog()
+	// One directory listing per folder instead of one API call per file: a
+	// 50-photo batch costs 1-2 requests here instead of 50.
+	dirSizes := map[string]map[string]int64{}
+	listDir := func(dir string) map[string]int64 {
+		if m, ok := dirSizes[dir]; ok {
+			return m
+		}
+		m := map[string]int64{}
+		if entries, err := vf.List(ctx, dir); err == nil {
+			for _, en := range entries {
+				if o, ok := en.(fs.Object); ok {
+					m[path.Base(o.Remote())] = o.Size()
+				}
+			}
+		}
+		dirSizes[dir] = m
+		return m
+	}
 	results := make([]map[string]any, 0, len(raw))
 	for _, item := range raw {
 		m, _ := item.(map[string]any)
@@ -131,7 +153,11 @@ func rcUploadCheck(ctx context.Context, in rc.Params) (rc.Params, error) {
 			continue
 		}
 		res["size"] = st.Size()
-		if o, err := vf.NewObject(ctx, dst); err == nil && o.Size() == st.Size() {
+		dir := path.Dir(dst)
+		if dir == "." {
+			dir = ""
+		}
+		if sz, found := listDir(dir)[path.Base(dst)]; found && sz == st.Size() {
 			res["status"] = "exists"
 			res["existing"] = dst
 			results = append(results, res)
@@ -195,13 +221,15 @@ func rcUploadStart(ctx context.Context, in rc.Params) (rc.Params, error) {
 }
 
 func runUpload(ctx context.Context, j *uploadJob, mod time.Time) {
-	select {
-	case upSem <- struct{}{}:
-		defer func() { <-upSem }()
-	case <-ctx.Done():
-		finishJob(j, jobCanceled, ctx.Err())
+	weight := int64(1)
+	if j.Size > 8<<20 {
+		weight = 3
+	}
+	if err := upSem.Acquire(ctx, weight); err != nil {
+		finishJob(j, jobCanceled, err)
 		return
 	}
+	defer upSem.Release(weight)
 	setState(j, jobRunning)
 
 	err := func() error {
@@ -237,6 +265,7 @@ func runUpload(ctx context.Context, j *uploadJob, mod time.Time) {
 	switch {
 	case err == nil:
 		finishJob(j, jobDone, nil)
+		invalidateLibrary()
 	case errors.Is(err, context.Canceled):
 		finishJob(j, jobCanceled, err)
 	default:

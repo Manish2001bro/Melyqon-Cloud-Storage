@@ -3,12 +3,16 @@ package core
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"github.com/rclone/rclone/fs"
 	"io"
+	mrand "math/rand"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -326,6 +330,20 @@ func TestUploadDedupLibraryThumbs(t *testing.T) {
 		t.Fatalf("cache not cleared: %v", info)
 	}
 
+	// the sealed library snapshot answers instantly on a cold start
+	time.Sleep(300 * time.Millisecond) // saveLibrary runs in the background
+	rpc("melyqon/vault/lock", map[string]any{})
+	if out := rpc("melyqon/vault/unlock", map[string]any{"password": "a long master password"}); out["ok"] != true {
+		t.Fatalf("unlock: %v", out)
+	}
+	snap := rpc("melyqon/library/list", map[string]any{})
+	if snap["stale"] != true || len(snap["items"].([]any)) != 2 {
+		t.Fatalf("cold-start snapshot wrong: stale=%v items=%v", snap["stale"], snap["items"])
+	}
+	if fresh := rpc("melyqon/library/list", map[string]any{"force": true}); fresh["stale"] == true || len(fresh["items"].([]any)) != 2 {
+		t.Fatalf("forced listing should be fresh: %v", fresh["stale"])
+	}
+
 	// catalog survives lock/unlock (sealed on disk)
 	rpc("melyqon/vault/lock", map[string]any{})
 	if out := rpc("melyqon/vault/unlock", map[string]any{"password": "a long master password"}); out["ok"] != true {
@@ -342,5 +360,189 @@ func TestUploadDedupLibraryThumbs(t *testing.T) {
 	rpc("melyqon/catalog/forget", map[string]any{"path": "Docs/a.bin"})
 	if code, _ := get("/thumb?id=" + id); code != http.StatusNotFound {
 		t.Fatalf("thumbnail should be gone after forget: %d", code)
+	}
+}
+
+func TestPrefetchStreamRangesAndSeeks(t *testing.T) {
+	// shrink the tunables so a few MB exercise ramp-up, parallelism and seeks
+	oldF, oldM, oldS, oldD := prefetchFirst, prefetchMax, prefetchStreams, dlChunk
+	prefetchFirst, prefetchMax, prefetchStreams, dlChunk = 16<<10, 128<<10, 6, 96<<10
+	defer func() { prefetchFirst, prefetchMax, prefetchStreams, dlChunk = oldF, oldM, oldS, oldD }()
+
+	tmp := t.TempDir()
+	wd, _ := os.Getwd()
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(wd) }()
+	e.mu.Lock()
+	e.dataDir = filepath.Join(tmp, "data")
+	e.cookie, e.session = "test", SessionOK
+	e.mu.Unlock()
+	_ = os.MkdirAll(e.dataDir, 0o700)
+	config.FileSetValue(rawRemote, "type", "local")
+	registerRC()
+	srv, err := Serve("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+	base := "http://" + srv.Addr
+
+	b, _ := json.Marshal(map[string]any{"password": "a long master password"})
+	req, _ := http.NewRequest(http.MethodPost, base+"/rpc/melyqon/vault/create", bytes.NewReader(b))
+	req.Header.Set("Authorization", "Bearer "+srv.Token)
+	if resp, err := http.DefaultClient.Do(req); err != nil || resp.StatusCode != 200 {
+		t.Fatalf("create: %v", err)
+	}
+
+	data := make([]byte, 3<<20+12345)
+	if _, err := rand.Read(data); err != nil {
+		t.Fatal(err)
+	}
+	put, _ := http.NewRequest(http.MethodPut, base+"/upload?p=big/video.mp4&t="+srv.Token, bytes.NewReader(data))
+	if resp, err := http.DefaultClient.Do(put); err != nil || resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("upload: %v %v", err, resp)
+	}
+
+	// full download, attachment header, exact bytes
+	resp, err := http.Get(base + "/stream?p=big/video.mp4&dl=1&t=" + srv.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 || !bytes.Equal(got, data) {
+		t.Fatalf("full download mismatch: status %d len %d want %d", resp.StatusCode, len(got), len(data))
+	}
+	if !strings.Contains(resp.Header.Get("Content-Disposition"), "video.mp4") {
+		t.Fatalf("missing attachment header: %q", resp.Header.Get("Content-Disposition"))
+	}
+
+	// many random ranges, as a video player seeking around would send
+	rng := mrand.New(mrand.NewSource(7))
+	for i := 0; i < 40; i++ {
+		start := rng.Int63n(int64(len(data)))
+		end := start + rng.Int63n(600<<10)
+		if end >= int64(len(data)) {
+			end = int64(len(data)) - 1
+		}
+		r, _ := http.NewRequest(http.MethodGet, base+"/stream?p=big/video.mp4&t="+srv.Token, nil)
+		r.Header.Set("Range", "bytes="+strconv.FormatInt(start, 10)+"-"+strconv.FormatInt(end, 10))
+		rs, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		part, _ := io.ReadAll(rs.Body)
+		_ = rs.Body.Close()
+		if rs.StatusCode != http.StatusPartialContent || !bytes.Equal(part, data[start:end+1]) {
+			t.Fatalf("range %d-%d wrong: status %d, %d bytes", start, end, rs.StatusCode, len(part))
+		}
+	}
+
+	// reader-level seek pattern: forward, back, to the end, then start again
+	vf, err := VaultFs(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := vf.NewObject(context.Background(), "big/video.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr := newPrefetchReader(context.Background(), obj, nil, streamProfile())
+	defer func() { _ = pr.Close() }()
+	read := func(at int64, n int) []byte {
+		if _, err := pr.Seek(at, io.SeekStart); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, n)
+		if _, err := io.ReadFull(pr, buf); err != nil {
+			t.Fatalf("read at %d: %v", at, err)
+		}
+		return buf
+	}
+	for _, c := range []struct {
+		at int64
+		n  int
+	}{{0, 70000}, {1 << 20, 400000}, {5000, 10}, {int64(len(data)) - 1000, 1000}, {123, 2 << 20}} {
+		if !bytes.Equal(read(c.at, c.n), data[c.at:c.at+int64(c.n)]) {
+			t.Fatalf("seek read mismatch at %d", c.at)
+		}
+	}
+	if end, _ := pr.Seek(0, io.SeekEnd); end != int64(len(data)) {
+		t.Fatalf("size via SeekEnd wrong: %d", end)
+	}
+}
+
+// slowObj behaves like a cloud host that throttles every connection.
+type slowObj struct {
+	fs.Object
+	perConn int // bytes per second per connection
+}
+
+type slowReader struct {
+	io.ReadCloser
+	perConn int
+}
+
+func (s slowReader) Read(p []byte) (int, error) {
+	if len(p) > 64<<10 {
+		p = p[:64<<10]
+	}
+	n, err := s.ReadCloser.Read(p)
+	time.Sleep(time.Duration(float64(n) / float64(s.perConn) * float64(time.Second)))
+	return n, err
+}
+
+func (o slowObj) Open(ctx context.Context, opts ...fs.OpenOption) (io.ReadCloser, error) {
+	time.Sleep(30 * time.Millisecond) // per-request latency
+	rc, err := o.Object.Open(ctx, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return slowReader{rc, o.perConn}, nil
+}
+
+// Measures what the parallel reader buys on a throttled host and records the
+// numbers in the test log (go test -v).
+func TestPrefetchBeatsSingleConnectionWhenThrottled(t *testing.T) {
+	tmp := t.TempDir()
+	data := make([]byte, 8<<20)
+	_, _ = rand.Read(data)
+	if err := os.WriteFile(filepath.Join(tmp, "f.bin"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lf, err := fs.NewFs(context.Background(), tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := lf.NewObject(context.Background(), "f.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj := slowObj{Object: base, perConn: 3 << 20} // 3 MB/s per connection
+
+	t0 := time.Now()
+	rc, _ := obj.Open(context.Background())
+	single, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	dSingle := time.Since(t0)
+
+	t0 = time.Now()
+	pr := newPrefetchReader(context.Background(), obj, nil, downloadProfile())
+	par, err := io.ReadAll(pr)
+	_ = pr.Close()
+	dPar := time.Since(t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(single, data) || !bytes.Equal(par, data) {
+		t.Fatal("content mismatch")
+	}
+	mb := float64(len(data)) / (1 << 20)
+	t.Logf("8 MB at 3 MB/s per connection: single %.1fs (%.1f MB/s) vs parallel %.1fs (%.1f MB/s) = %.1fx",
+		dSingle.Seconds(), mb/dSingle.Seconds(), dPar.Seconds(), mb/dPar.Seconds(), dSingle.Seconds()/dPar.Seconds())
+	if dPar*25 > dSingle*10 { // require at least 2.5x
+		t.Fatalf("parallel reader should be at least 2.5x faster: %v vs %v", dPar, dSingle)
 	}
 }

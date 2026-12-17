@@ -132,6 +132,8 @@ func rcSessionClear(ctx context.Context, in rc.Params) (rc.Params, error) {
 	e.cookie, e.session, e.vaultSt = "", SessionNone, VaultUnknown
 	e.mu.Unlock()
 	_ = os.RemoveAll(browserProfileDir()) // signing out also forgets the browser session
+	_ = os.Remove(libraryFile())
+	_ = os.Remove(filepath.Join(e.dataDir, "catalog.mqc"))
 	return ok(), nil
 }
 
