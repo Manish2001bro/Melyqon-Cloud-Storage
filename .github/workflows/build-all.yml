@@ -56,7 +56,7 @@ jobs:
             -o dist/melyqon-core ./cmd/melyqon-core
           ls -l dist; s=$(stat -c%s dist/melyqon-core); echo "engine size: $((s/1048576)) MB"
           [ $((s/1048576)) -le $CORE_MAX_MB ] || { echo "::error::engine exceeds ${CORE_MAX_MB} MB budget"; exit 1; }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: core-linux, path: dist/melyqon-core, if-no-files-found: error }
 
   core-windows:
@@ -88,7 +88,7 @@ jobs:
             -o dist/melyqon-core.exe ./cmd/melyqon-core
           s=$(stat -c%s dist/melyqon-core.exe); echo "engine size: $((s/1048576)) MB"
           [ $((s/1048576)) -le $CORE_MAX_MB ] || { echo "::error::engine exceeds ${CORE_MAX_MB} MB budget"; exit 1; }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: core-windows, path: dist/melyqon-core.exe, if-no-files-found: error }
 
   core-macos:
@@ -110,7 +110,7 @@ jobs:
           lipo -create -output dist/melyqon-core dist/core-arm64 dist/core-amd64
           rm dist/core-arm64 dist/core-amd64
           ls -l dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: core-macos, path: dist/melyqon-core, if-no-files-found: error }
 
   # ------------------------------------------------------------------ Android
@@ -154,7 +154,7 @@ jobs:
         run: |
           flutter build apk --release --target-platform "$PLAT" --split-debug-info=build/symbols
           cp build/app/outputs/flutter-apk/app-release.apk ../Melyqon-Cloud-Storage.apk
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: Melyqon-Cloud-Storage.apk, path: Melyqon-Cloud-Storage.apk, if-no-files-found: error }
 
   # ------------------------------------------------------------------ Windows
@@ -182,7 +182,7 @@ jobs:
           choco install innosetup -y --no-progress
           "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "app/installer/windows.iss"
           ls -l dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: Melyqon-Cloud-Storage.exe, path: dist/Melyqon-Cloud-Storage.exe, if-no-files-found: error }
 
   # -------------------------------------------------------------------- macOS
@@ -208,7 +208,7 @@ jobs:
           codesign --force --deep --sign - "$APP"
           mkdir -p stage && cp -R "$APP" stage/ && ln -s /Applications stage/Applications
           hdiutil create -volname "Melyqon Cloud Storage" -srcfolder stage -ov -format UDZO Melyqon-Cloud-Storage.dmg
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: Melyqon-Cloud-Storage.dmg, path: Melyqon-Cloud-Storage.dmg, if-no-files-found: error }
 
   # -------------------------------------------------------------------- Linux
@@ -249,7 +249,7 @@ jobs:
           wget -q -O appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool
           ARCH=x86_64 ./appimagetool --appimage-extract-and-run $AD Melyqon-Cloud-Storage.AppImage
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: Melyqon-Cloud-Storage.AppImage, path: Melyqon-Cloud-Storage.AppImage, if-no-files-found: error }
 
   # --------------------------------------------------------------------- iOS
@@ -299,7 +299,7 @@ jobs:
           zip -qry Melyqon-Cloud-Storage.ipa Payload
           sz=$(stat -f%z Melyqon-Cloud-Storage.ipa); echo "IPA bytes: $sz"
           [ "$sz" -gt 8000000 ] || { echo "::error::IPA is only $sz bytes - Flutter/engine frameworks were not embedded"; exit 1; }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with: { name: Melyqon-Cloud-Storage.ipa, path: Melyqon-Cloud-Storage.ipa, if-no-files-found: error }
 
   # ----------------------------------------------------------------- release
