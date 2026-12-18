@@ -1,20 +1,29 @@
 package com.melyqon.cloudstorage.core;
 
+import android.app.Activity;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.database.Cursor;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Matrix;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
+import android.os.ParcelFileDescriptor;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.DocumentsContract;
 import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.webkit.MimeTypeMap;
 
 import java.io.ByteArrayOutputStream;
+import java.util.ArrayList;
+import java.util.List;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
@@ -26,11 +35,19 @@ import java.util.Locale;
 import java.util.Map;
 
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
+import io.flutter.embedding.engine.plugins.activity.ActivityAware;
+import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding;
 import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
+import io.flutter.plugin.common.PluginRegistry;
 import melyqonmobile.Melyqonmobile;
 
-public class MelyqonCorePlugin implements FlutterPlugin, MethodChannel.MethodCallHandler {
+public class MelyqonCorePlugin implements FlutterPlugin, MethodChannel.MethodCallHandler,
+        ActivityAware, PluginRegistry.ActivityResultListener {
+    private static final int REQ_PICK = 7311;
+    private Activity activity;
+    private MethodChannel.Result pendingPick;
+
     private MethodChannel channel;
     private Context appContext;
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -45,6 +62,74 @@ public class MelyqonCorePlugin implements FlutterPlugin, MethodChannel.MethodCal
     @Override
     public void onDetachedFromEngine(FlutterPluginBinding binding) {
         channel.setMethodCallHandler(null);
+    }
+
+    @Override
+    public void onAttachedToActivity(ActivityPluginBinding b) {
+        activity = b.getActivity();
+        b.addActivityResultListener(this);
+    }
+
+    @Override
+    public void onDetachedFromActivityForConfigChanges() {
+        activity = null;
+    }
+
+    @Override
+    public void onReattachedToActivityForConfigChanges(ActivityPluginBinding b) {
+        activity = b.getActivity();
+        b.addActivityResultListener(this);
+    }
+
+    @Override
+    public void onDetachedFromActivity() {
+        activity = null;
+    }
+
+    @Override
+    public boolean onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode != REQ_PICK) return false;
+        MethodChannel.Result r = pendingPick;
+        pendingPick = null;
+        if (r == null) return true;
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (resultCode == Activity.RESULT_OK && data != null) {
+            List<Uri> uris = new ArrayList<>();
+            if (data.getClipData() != null) {
+                for (int i = 0; i < data.getClipData().getItemCount(); i++) {
+                    uris.add(data.getClipData().getItemAt(i).getUri());
+                }
+            } else if (data.getData() != null) {
+                uris.add(data.getData());
+            }
+            ContentResolver cr = appContext.getContentResolver();
+            for (Uri u : uris) {
+                Map<String, Object> m = new HashMap<>();
+                m.put("uri", u.toString());
+                String name = "file";
+                long size = -1;
+                long modified = 0;
+                try (Cursor c = cr.query(u, null, null, null, null)) {
+                    if (c != null && c.moveToFirst()) {
+                        int ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                        int si = c.getColumnIndex(OpenableColumns.SIZE);
+                        int mi = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED);
+                        if (ni >= 0) name = c.getString(ni);
+                        if (si >= 0 && !c.isNull(si)) size = c.getLong(si);
+                        if (mi >= 0 && !c.isNull(mi)) modified = c.getLong(mi);
+                    }
+                } catch (Exception ignored) {
+                }
+                String mime = cr.getType(u);
+                m.put("name", name);
+                m.put("size", size);
+                m.put("modified", modified);
+                m.put("mime", mime == null ? mimeOf(name) : mime);
+                out.add(m);
+            }
+        }
+        r.success(out);
+        return true;
     }
 
     @Override
@@ -117,6 +202,76 @@ public class MelyqonCorePlugin implements FlutterPlugin, MethodChannel.MethodCal
             } catch (Exception e) {
                 result.success(false);
             }
+        } else if ("pickFiles".equals(call.method)) {
+            if (activity == null) {
+                result.error("pick", "No activity", null);
+            } else if (pendingPick != null) {
+                result.error("pick", "A picker is already open", null);
+            } else {
+                List<String> types = call.argument("mimeTypes");
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                if (types != null && types.size() == 1) {
+                    i.setType(types.get(0));
+                } else {
+                    i.setType("*/*");
+                    if (types != null && types.size() > 1) {
+                        i.putExtra(Intent.EXTRA_MIME_TYPES, types.toArray(new String[0]));
+                    }
+                }
+                pendingPick = result;
+                activity.startActivityForResult(i, REQ_PICK);
+            }
+        } else if ("openFd".equals(call.method)) {
+            final String uri = call.argument("uri");
+            new Thread(() -> {
+                try {
+                    // The engine takes ownership of this descriptor and reads the
+                    // file straight from its source: nothing is copied to the phone.
+                    ParcelFileDescriptor pfd = appContext.getContentResolver().openFileDescriptor(Uri.parse(uri), "r");
+                    if (pfd == null) throw new Exception("Cannot open file");
+                    final int fd = pfd.detachFd();
+                    ui.post(() -> result.success(fd));
+                } catch (Exception e) {
+                    final String m = String.valueOf(e.getMessage());
+                    ui.post(() -> result.error("openFd", m, null));
+                }
+            }).start();
+        } else if ("thumbFromUri".equals(call.method)) {
+            final String uri = call.argument("uri");
+            final String mime = call.argument("mime");
+            Integer mw = call.argument("maxWidth");
+            final int maxW = mw == null ? 320 : mw;
+            new Thread(() -> {
+                byte[] out = null;
+                try {
+                    out = makeThumb(Uri.parse(uri), mime, maxW);
+                } catch (Throwable ignored) {
+                }
+                final byte[] res = out;
+                ui.post(() -> result.success(res));
+            }).start();
+        } else if ("keepAlive".equals(call.method)) {
+            Boolean on = call.argument("on");
+            String text = call.argument("text");
+            Intent svc = new Intent(appContext, TransferService.class);
+            svc.putExtra("text", text == null ? "Transferring files" : text);
+            try {
+                if (Boolean.TRUE.equals(on)) {
+                    if (Build.VERSION.SDK_INT >= 33 && activity != null
+                            && appContext.checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                            != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                        activity.requestPermissions(new String[] {"android.permission.POST_NOTIFICATIONS"}, 7312);
+                    }
+                    appContext.startForegroundService(svc);
+                } else {
+                    appContext.stopService(svc);
+                }
+            } catch (Exception ignored) {
+                // never let a notification problem break a transfer
+            }
+            result.success(null);
         } else if ("stop".equals(call.method)) {
             Melyqonmobile.stop();
             result.success(null);
@@ -211,5 +366,62 @@ public class MelyqonCorePlugin implements FlutterPlugin, MethodChannel.MethodCal
         m.put("done", done);
         m.put("total", total);
         ui.post(() -> channel.invokeMethod("dlProgress", m));
+    }
+
+    /** Small JPEG preview made straight from the content URI (no file copy). */
+    private byte[] makeThumb(Uri uri, String mime, int maxW) throws Exception {
+        ContentResolver cr = appContext.getContentResolver();
+        Bitmap b;
+        if (mime != null && mime.startsWith("video/")) {
+            MediaMetadataRetriever r = new MediaMetadataRetriever();
+            try {
+                r.setDataSource(appContext, uri);
+                b = r.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                if (b == null) b = r.getFrameAtTime();
+            } finally {
+                try {
+                    r.release();
+                } catch (Exception ignored) {
+                }
+            }
+        } else {
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            try (InputStream in = cr.openInputStream(uri)) {
+                BitmapFactory.decodeStream(in, null, o);
+            }
+            if (o.outWidth <= 0) return null;
+            int sample = 1;
+            while (o.outWidth / (sample * 2) >= maxW) sample *= 2;
+            o.inJustDecodeBounds = false;
+            o.inSampleSize = sample; // decode small: low memory even for 50 MP photos
+            try (InputStream in = cr.openInputStream(uri)) {
+                b = BitmapFactory.decodeStream(in, null, o);
+            }
+            if (b != null) {
+                int rot = 0;
+                try (InputStream in = cr.openInputStream(uri)) {
+                    int ori = new android.media.ExifInterface(in)
+                        .getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1);
+                    if (ori == 6) rot = 90;
+                    else if (ori == 3) rot = 180;
+                    else if (ori == 8) rot = 270;
+                } catch (Exception ignored) {
+                }
+                if (rot != 0) {
+                    Matrix m = new Matrix();
+                    m.postRotate(rot);
+                    b = Bitmap.createBitmap(b, 0, 0, b.getWidth(), b.getHeight(), m, true);
+                }
+            }
+        }
+        if (b == null) return null;
+        if (b.getWidth() > maxW) {
+            int h = Math.max(1, b.getHeight() * maxW / b.getWidth());
+            b = Bitmap.createScaledBitmap(b, maxW, h, true);
+        }
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        b.compress(Bitmap.CompressFormat.JPEG, 72, bos);
+        return bos.toByteArray();
     }
 }

@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -12,6 +13,7 @@ import 'package:video_player/video_player.dart';
 import '../app_state.dart';
 import '../downloader.dart';
 import '../library.dart';
+import '../native_picker.dart';
 import '../thumbnailer.dart';
 
 const _vault = 'mvault:';
@@ -23,13 +25,25 @@ class Entry {
   final bool isDir;
 }
 
-class _UpItem {
-  _UpItem(this.id, this.name, this.src, this.temp);
-  final String id, name, src;
+class _Src {
+  _Src({this.path, this.uri, required this.name, this.mime, this.temp = false});
+  final String? path, uri, mime;
+  final String name;
   final bool temp; // a picker cache copy that we delete afterwards
-  int done = 0, size = 0;
+}
+
+class _UpItem {
+  _UpItem(this.id, this.name, {this.path, this.uri, this.mime, this.temp = false});
+  final String id, name;
+  final String? path, uri, mime;
+  final bool temp;
+  int done = 0, read = 0, size = 0;
   String state = 'queued';
   String? error;
+  double speed = 0; // bytes per second, smoothed
+  int _lastDone = 0, _lastMs = 0;
+  // every byte has been handed over; TeraBox is still confirming the file
+  bool get finalizing => state == 'running' && size > 0 && read >= size;
 }
 
 class _DlItem {
@@ -176,21 +190,72 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
 
   // ---- upload with pre-flight duplicate check --------------------------------
 
-  Future<void> _upload() async {
-    final res = await FilePicker.platform.pickFiles(allowMultiple: true);
-    if (res == null) return;
-    final temp = s.core.isMobile; // picker copies into cache on mobile
-    final picked = res.files.where((f) => f.path != null).toList();
-    if (picked.isEmpty) return;
+  void _chooseUpload() {
+    if (!NativePicker.supported) {
+      _upload();
+      return;
+    }
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (_) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ListTile(
+            leading: const Icon(Icons.photo_library_outlined),
+            title: const Text('Photos & videos'),
+            onTap: () { Navigator.pop(context); _upload(media: true); },
+          ),
+          ListTile(
+            leading: const Icon(Icons.insert_drive_file_outlined),
+            title: const Text('Files'),
+            onTap: () { Navigator.pop(context); _upload(); },
+          ),
+        ]),
+      ),
+    );
+  }
 
-    final req = [
-      for (final f in picked) {'src': f.path!, 'dst': p.posix.join(cwd, f.name)}
-    ];
+  Future<void> _upload({bool media = false}) async {
+    final srcs = <_Src>[];
+    if (NativePicker.supported) {
+      // Android: no copy. The engine reads each file straight from its source.
+      try {
+        final picked = await NativePicker.pick(mimeTypes: media ? const ['image/*', 'video/*'] : null);
+        for (final it in picked) {
+          srcs.add(_Src(uri: it.uri, name: it.name, mime: it.mime));
+        }
+      } catch (e) {
+        _snack('Could not open the picker: $e');
+        return;
+      }
+    } else {
+      final res = await FilePicker.platform.pickFiles(allowMultiple: true);
+      if (res == null) return;
+      for (final f in res.files) {
+        if (f.path != null) srcs.add(_Src(path: f.path, name: f.name, temp: s.core.isMobile));
+      }
+    }
+    if (srcs.isEmpty) return;
+    _snack('Checking ${srcs.length} file${srcs.length == 1 ? '' : 's'}…');
+
+    final req = <Map<String, dynamic>>[];
+    for (final x in srcs) {
+      final dst = p.posix.join(cwd, x.name);
+      if (x.uri != null) {
+        var fd = 0; // 0 = the engine reports this one file as unreadable
+        try {
+          fd = await NativePicker.openFd(x.uri!);
+        } catch (_) {}
+        req.add({'fd': fd, 'name': x.name, 'dst': dst});
+      } else {
+        req.add({'src': x.path, 'name': x.name, 'dst': dst});
+      }
+    }
     Map<String, dynamic> chk;
     try {
-      chk = await s.core.rpc('melyqon/upload/check', {'files': req});
+      chk = await s.core.rpc('melyqon/upload/check', {'files': req}, const Duration(minutes: 15));
     } catch (e) {
       _snack('Could not check files: $e');
+      s.log('upload check failed: $e');
       _cleanPickerCache();
       s.sessionCheck();
       return;
@@ -200,45 +265,77 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
       return;
     }
     final results = (chk['results'] as List).cast<Map<String, dynamic>>();
+    _Src srcOf(Map<String, dynamic> r) => srcs[(r['i'] as num).toInt()];
+    void dropTemp(Iterable<Map<String, dynamic>> rs) {
+      for (final r in rs) {
+        final x = srcOf(r);
+        if (x.temp && x.path != null) _rm(x.path!);
+      }
+    }
+
+    final broken = results.where((r) => r['status'] == 'error').toList();
     final dups = results.where((r) => r['status'] == 'exists' || r['status'] == 'duplicate').toList();
 
     var choice = _DupChoice.skip;
     if (dups.isNotEmpty) {
       choice = await _askDuplicates(dups, results.length);
       if (choice == _DupChoice.cancel) {
-        if (temp) for (final r in results) { _rm(r['src'] as String); }
+        dropTemp(results);
         return;
       }
     }
     final go = results.where((r) =>
         r['status'] == 'new' ||
         (choice == _DupChoice.anyway && (r['status'] == 'exists' || r['status'] == 'duplicate'))).toList();
-    final skipped = results.where((r) => !go.contains(r)).toList();
-    if (temp) for (final r in skipped) { _rm(r['src'] as String); }
+    dropTemp(results.where((r) => !go.contains(r)));
+    if (broken.isNotEmpty) {
+      _snack('${broken.length} file${broken.length == 1 ? '' : 's'} could not be read and were skipped.');
+    }
     if (go.isEmpty) {
       _cleanPickerCache();
-      _snack(dups.length == results.length
-          ? 'Already uploaded. Nothing was sent, so no data used.'
-          : 'Nothing to upload.');
+      if (broken.isEmpty) {
+        _snack(dups.length == results.length
+            ? 'Already uploaded. Nothing was sent, so no data used.'
+            : 'Nothing to upload.');
+      }
       return;
     }
-    if (skipped.isNotEmpty) {
-      _snack('${skipped.length} already uploaded, skipped. Uploading ${go.length}.');
-    }
+    final skippedDup = dups.length - (choice == _DupChoice.anyway ? dups.length : 0);
+    if (skippedDup > 0) _snack('$skippedDup already uploaded, skipped. Uploading ${go.length}.');
+
     for (final r in go) {
+      final x = srcOf(r);
       try {
-        final st = await s.core.rpc('melyqon/upload/start', {'src': r['src'], 'dst': r['dst']});
+        final body = <String, dynamic>{'dst': r['dst'], 'name': x.name};
+        if (x.uri != null) {
+          body['fd'] = await NativePicker.openFd(x.uri!);
+        } else {
+          body['src'] = x.path;
+        }
+        final st = await s.core.rpc('melyqon/upload/start', body);
         if (st['ok'] == true) {
           final id = st['id'] as String;
-          ups[id] = _UpItem(id, p.basename(r['src'] as String), r['src'] as String, temp)
+          ups[id] = _UpItem(id, x.name, path: x.path, uri: x.uri, mime: x.mime, temp: x.temp)
             ..size = ((r['size'] ?? 0) as num).toInt();
+        } else {
+          _snack('${x.name}: ${st['message'] ?? 'could not start'}');
         }
       } catch (e) {
+        s.log('upload start failed: $e');
         _snack('Upload failed to start: $e');
       }
     }
     tick.value++;
     _startPolling();
+  }
+
+  // Android keeps a backgrounded app alive only with a foreground service.
+  void _syncKeepAlive() {
+    final busy = ups.isNotEmpty || dls.isNotEmpty;
+    NativePicker.keepAlive(busy,
+        text: ups.isNotEmpty
+            ? 'Uploading ${ups.length} file${ups.length == 1 ? '' : 's'}'
+            : 'Downloading ${dls.length} file${dls.length == 1 ? '' : 's'}');
   }
 
   // file_picker keeps a full copy of every picked file in the app cache.
@@ -270,7 +367,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
                 dense: true,
                 contentPadding: EdgeInsets.zero,
                 leading: const Icon(Icons.check_circle_outline),
-                title: Text(p.basename(d['src'] as String), maxLines: 1, overflow: TextOverflow.ellipsis),
+                title: Text('${d['name'] ?? ''}', maxLines: 1, overflow: TextOverflow.ellipsis),
                 subtitle: Text(d['status'] == 'exists' ? 'Same file is already here' : 'Already stored as ${d['existing']}',
                     maxLines: 1, overflow: TextOverflow.ellipsis),
               ),
@@ -289,6 +386,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
 
   void _startPolling() {
     _poll ??= Timer.periodic(const Duration(milliseconds: 700), (_) => _pollUploads());
+    _syncKeepAlive();
   }
 
   bool _polling = false;
@@ -297,21 +395,43 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
     if (_polling || ups.isEmpty) return;
     _polling = true;
     try {
-      final r = await s.core.rpc('melyqon/upload/status');
+      final r = await s.core.rpc('melyqon/upload/status', null, const Duration(seconds: 15));
       final jobs = (r['jobs'] as List? ?? []).cast<Map<String, dynamic>>();
+      final seen = <String>{};
       final finished = <String>[];
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
       for (final j in jobs) {
-        final u = ups[j['id']];
+        final id = j['id'] as String;
+        final u = ups[id];
         if (u == null) continue;
-        u.done = ((j['done'] ?? 0) as num).toInt();
+        seen.add(id);
+        final d = ((j['done'] ?? 0) as num).toInt();
+        if (u._lastMs != 0 && nowMs > u._lastMs) {
+          final inst = (d - u._lastDone) * 1000 / (nowMs - u._lastMs);
+          u.speed = u.speed == 0 ? inst : u.speed * 0.7 + inst * 0.3;
+        }
+        u._lastDone = d;
+        u._lastMs = nowMs;
+        u.done = d;
+        u.read = ((j['read'] ?? 0) as num).toInt();
         u.state = j['state'] as String? ?? u.state;
         u.error = j['error'] as String?;
         if (u.state == 'done' || u.state == 'failed' || u.state == 'canceled') {
-          finished.add(u.id);
+          finished.add(id);
           if (u.state == 'failed') _snack('${u.name}: ${u.error ?? 'upload failed'}');
-          // Thumbnail first (it needs the local file), then delete the copy.
+          // Thumbnail first (it may need the original), then clean up.
           // Runs beside the poll loop so progress of other files never stalls.
           unawaited(_finishItem(u, u.state == 'done' ? j['hash'] as String? : null));
+        }
+      }
+      // A job the engine no longer knows can never finish: drop it, do not
+      // leave a "100%" card on screen forever.
+      for (final id in ups.keys.toList()) {
+        if (!seen.contains(id) && !finished.contains(id)) {
+          s.log('upload $id vanished from the engine; removing it');
+          finished.add(id);
+          final u = ups[id]!;
+          if (u.temp && u.path != null) _rm(u.path!);
         }
       }
       for (final id in finished) { ups.remove(id); }
@@ -320,8 +440,10 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
         _poll = null;
         if (finished.isNotEmpty) _reloadAll();
       }
+      _syncKeepAlive();
       tick.value++;
-    } catch (_) {
+    } catch (e) {
+      s.log('upload poll error: $e');
       s.sessionCheck();
     } finally {
       _polling = false;
@@ -338,7 +460,9 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
         }
         _thumbWork++;
         try {
-          final bytes = await Thumbnailer.make(u.src);
+          final bytes = u.uri != null
+              ? await NativePicker.thumb(u.uri!, u.mime ?? '')
+              : (u.path != null ? await Thumbnailer.make(u.path!) : null);
           if (bytes != null) {
             await s.core.rpc('melyqon/thumb/put', {'id': hash.substring(0, 32), 'data': base64Encode(bytes)});
           }
@@ -346,10 +470,10 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
           _thumbWork--;
         }
       }
-    } catch (_) {
-      // a missing preview is never fatal
+    } catch (e) {
+      s.log('thumbnail skipped: $e'); // a missing preview is never fatal
     } finally {
-      if (u.temp) _rm(u.src);
+      if (u.temp && u.path != null) _rm(u.path!);
       if (ups.isEmpty && _thumbWork == 0) {
         _cleanPickerCache();
         lib.refresh(); // pick up the freshly stored previews (cheap: cached listing)
@@ -452,6 +576,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
     final item = _DlItem(name);
     dls[id] = item;
     tick.value++;
+    _syncKeepAlive();
     try {
       final uri = await Downloader.saveToDownloads(
         id: id,
@@ -474,6 +599,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
     } finally {
       dls.remove(id);
       tick.value++;
+      _syncKeepAlive();
     }
   }
 
@@ -570,7 +696,7 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
         if (_folderMode)
           FloatingActionButton.small(heroTag: 'mk', onPressed: _mkdir, child: const Icon(Icons.create_new_folder_outlined)),
         const SizedBox(height: 10),
-        FloatingActionButton.extended(heroTag: 'up', onPressed: _upload, icon: const Icon(Icons.upload), label: const Text('Upload')),
+        FloatingActionButton.extended(heroTag: 'up', onPressed: _chooseUpload, icon: const Icon(Icons.upload), label: const Text('Upload')),
       ]),
       body: Column(children: [
         if (s.notice != null) MaterialBanner(content: Text(s.notice!), actions: const [SizedBox()]),
@@ -597,25 +723,40 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
     final list = ups.values.toList();
     final total = list.fold<int>(0, (a, u) => a + u.size);
     final done = list.fold<int>(0, (a, u) => a + u.done);
+    final speed = list.fold<double>(0, (a, u) => a + (u.state == 'running' ? u.speed : 0));
+    final left = speed > 1024 ? ((total - done) / speed).round() : -1;
+    final allFinalizing = list.isNotEmpty && list.every((u) => u.finalizing);
+    String eta(int sec) => sec < 90 ? '${sec}s' : (sec < 5400 ? '${(sec / 60).round()} min' : '${(sec / 3600).toStringAsFixed(1)} h');
     return Card(
       margin: const EdgeInsets.fromLTRB(12, 8, 12, 4),
       child: Padding(
         padding: const EdgeInsets.all(12),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('Uploading ${list.length} file${list.length == 1 ? '' : 's'}  ·  ${_size(done)} of ${_size(total)}'),
+          Text(
+            allFinalizing
+                ? 'Finishing ${list.length} upload${list.length == 1 ? '' : 's'}…'
+                : 'Uploading ${list.length} file${list.length == 1 ? '' : 's'}  ·  ${_size(done)} of ${_size(total)}'
+                    '${speed > 1024 ? '  ·  ${_size(speed.round())}/s' : ''}${left >= 0 ? '  ·  ${eta(left)} left' : ''}',
+          ),
           const SizedBox(height: 6),
-          LinearProgressIndicator(value: total == 0 ? null : done / total),
+          LinearProgressIndicator(value: (total == 0 || allFinalizing) ? null : done / total),
           for (final u in list.take(3))
             ListTile(
               dense: true,
               contentPadding: EdgeInsets.zero,
               title: Text(u.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-              subtitle: Text(u.state == 'queued' ? 'Waiting…' : '${u.size == 0 ? 0 : (u.done * 100 ~/ u.size)}%'),
+              subtitle: Text(u.state == 'queued'
+                  ? 'Waiting…'
+                  : (u.finalizing
+                      ? 'Finishing… TeraBox is confirming the file'
+                      : '${u.size == 0 ? 0 : (u.done * 100 ~/ u.size)}%')),
               trailing: IconButton(
+                tooltip: 'Cancel',
                 icon: const Icon(Icons.close),
                 onPressed: () => s.core.rpc('melyqon/upload/cancel', {'id': u.id}),
               ),
             ),
+          if (list.length > 3) Text('+ ${list.length - 3} more'),
         ]),
       ),
     );
@@ -693,48 +834,80 @@ class _HomeScreenState extends State<HomeScreen> with SingleTickerProviderStateM
     );
   }
 
+  static const _months = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
+    'August', 'September', 'October', 'November', 'December'];
+
+  // Photos and videos grouped by month, newest first, like a camera roll.
   Widget _grid(List<LibItem> list) {
-    return GridView.builder(
-      padding: const EdgeInsets.all(4),
+    final sections = <(String, List<LibItem>)>[];
+    String? cur;
+    for (final it in list) {
+      final d = DateTime.fromMillisecondsSinceEpoch(it.time * 1000);
+      final key = '${_months[d.month - 1]} ${d.year}';
+      if (key != cur) {
+        sections.add((key, <LibItem>[]));
+        cur = key;
+      }
+      sections.last.$2.add(it);
+    }
+    return CustomScrollView(
       cacheExtent: 800,
       physics: const AlwaysScrollableScrollPhysics(),
-      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-        maxCrossAxisExtent: 140,
-        mainAxisSpacing: 4,
-        crossAxisSpacing: 4,
-      ),
-      itemCount: list.length,
-      addAutomaticKeepAlives: false,
-      itemBuilder: (_, i) {
-        final it = list[i];
-        return GestureDetector(
-          onTap: () => _openFile(it.path),
-          onLongPress: () => _itemMenu(it),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(6),
-            child: Stack(fit: StackFit.expand, children: [
-              ColoredBox(
-                color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                child: it.thumb == null
-                    ? Icon(_icon(it.cat), size: 36)
-                    : Image.network(
-                        s.core.thumbUrl(it.thumb!),
-                        fit: BoxFit.cover,
-                        cacheWidth: 300, // decode small: smooth scrolling, tiny RAM
-                        gaplessPlayback: true,
-                        errorBuilder: (_, __, ___) => Icon(_icon(it.cat), size: 36),
-                      ),
-              ),
-              if (it.cat == Cat.video)
-                const Positioned(
-                  right: 6,
-                  bottom: 6,
-                  child: Icon(Icons.play_circle_fill, color: Colors.white, size: 22, shadows: [Shadow(blurRadius: 4)]),
-                ),
-            ]),
+      slivers: [
+        for (final sec in sections) ...[
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 14, 12, 6),
+              child: Text(sec.$1, style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600)),
+            ),
           ),
-        );
-      },
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            sliver: SliverGrid(
+              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                maxCrossAxisExtent: 140,
+                mainAxisSpacing: 4,
+                crossAxisSpacing: 4,
+              ),
+              delegate: SliverChildBuilderDelegate(
+                (_, i) => _gridTile(sec.$2[i]),
+                childCount: sec.$2.length,
+                addAutomaticKeepAlives: false,
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _gridTile(LibItem it) {
+    return GestureDetector(
+      onTap: () => _openFile(it.path),
+      onLongPress: () => _itemMenu(it),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(6),
+        child: Stack(fit: StackFit.expand, children: [
+          ColoredBox(
+            color: Theme.of(context).colorScheme.surfaceContainerHighest,
+            child: it.thumb == null
+                ? Icon(_icon(it.cat), size: 36)
+                : Image.network(
+                    s.core.thumbUrl(it.thumb!),
+                    fit: BoxFit.cover,
+                    cacheWidth: 300, // decode small: smooth scrolling, tiny RAM
+                    gaplessPlayback: true,
+                    errorBuilder: (_, __, ___) => Icon(_icon(it.cat), size: 36),
+                  ),
+          ),
+          if (it.cat == Cat.video)
+            const Positioned(
+              right: 6,
+              bottom: 6,
+              child: Icon(Icons.play_circle_fill, color: Colors.white, size: 22, shadows: [Shadow(blurRadius: 4)]),
+            ),
+        ]),
+      ),
     );
   }
 
@@ -855,6 +1028,18 @@ class _SettingsState extends State<_Settings> {
               const Divider(),
             ],
             _StorageSection(state: s),
+            TextButton.icon(
+              icon: const Icon(Icons.bug_report_outlined),
+              label: const Text('Copy diagnostics (for support)'),
+              onPressed: () async {
+                final text = await s.diagnostics();
+                await Clipboard.setData(ClipboardData(text: text));
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Copied. It contains timings and errors only, no passwords or file contents.')));
+                }
+              },
+            ),
             const Divider(),
             SwitchListTile(
               title: const Text('Remember on this device'),

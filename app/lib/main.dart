@@ -41,6 +41,7 @@ class _MelyqonAppState extends State<MelyqonApp> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState lifecycle) {
     if (lifecycle == AppLifecycleState.resumed) state.onResume();
+    if (lifecycle == AppLifecycleState.paused || lifecycle == AppLifecycleState.hidden) state.onPause();
   }
 
   @override
@@ -68,7 +69,35 @@ class _MelyqonAppState extends State<MelyqonApp> with WidgetsBindingObserver {
         builder: (context, _) {
           switch (state.phase) {
             case Phase.booting:
-              return const Scaffold(body: Center(child: CircularProgressIndicator()));
+              return Scaffold(
+                body: Center(
+                  child: Column(mainAxisSize: MainAxisSize.min, children: [
+                    const CircularProgressIndicator(),
+                    const SizedBox(height: 18),
+                    Text(state.status),
+                  ]),
+                ),
+              );
+            case Phase.offline:
+              return Scaffold(
+                body: Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(32),
+                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      const Icon(Icons.cloud_off, size: 48),
+                      const SizedBox(height: 14),
+                      const Text('TeraBox is slow or unreachable', style: TextStyle(fontSize: 18)),
+                      const SizedBox(height: 8),
+                      const Text(
+                        'You are still signed in. Melyqon keeps trying by itself.',
+                        textAlign: TextAlign.center,
+                      ),
+                      const SizedBox(height: 18),
+                      FilledButton(onPressed: state.retryNow, child: const Text('Try now')),
+                    ]),
+                  ),
+                ),
+              );
             case Phase.needLogin:
               return LoginScreen(state: state);
             case Phase.needVaultSetup:

@@ -72,16 +72,21 @@ class CoreClient {
     }
   }
 
-  Future<http.Response> _post(String method, Map<String, dynamic>? body) {
-    return _http.post(
-      Uri.parse('http://$_addr/rpc/$method'),
-      headers: {'Authorization': 'Bearer $_token', 'Content-Type': 'application/json'},
-      body: jsonEncode(body ?? {}),
-    );
+  // No call may hang the UI forever. Long jobs (sign-in window, hashing a huge
+  // file, listing a big drive) pass a longer limit explicitly.
+  Future<http.Response> _post(String method, Map<String, dynamic>? body, [Duration? timeout]) {
+    return _http
+        .post(
+          Uri.parse('http://$_addr/rpc/$method'),
+          headers: {'Authorization': 'Bearer $_token', 'Content-Type': 'application/json'},
+          body: jsonEncode(body ?? {}),
+        )
+        .timeout(timeout ?? const Duration(seconds: 120),
+            onTimeout: () => throw CoreException('The engine did not answer ($method)'));
   }
 
-  Future<Map<String, dynamic>> rpc(String method, [Map<String, dynamic>? body]) async {
-    final r = await _post(method, body);
+  Future<Map<String, dynamic>> rpc(String method, [Map<String, dynamic>? body, Duration? timeout]) async {
+    final r = await _post(method, body, timeout);
     Map<String, dynamic> j = {};
     try {
       // Large replies (a whole-drive listing) are decoded off the UI thread.
@@ -98,7 +103,7 @@ class CoreClient {
   /// Like [rpc] for replies that are expensive to turn into objects: the raw
   /// body is handed to [parse], which runs in a background isolate.
   Future<T> rpcParsed<T>(String method, Map<String, dynamic>? body, T Function(Uint8List) parse) async {
-    final r = await _post(method, body);
+    final r = await _post(method, body, const Duration(minutes: 5));
     if (r.statusCode >= 400) {
       throw CoreException('HTTP ${r.statusCode}');
     }

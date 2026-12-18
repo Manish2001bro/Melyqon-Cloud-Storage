@@ -84,18 +84,42 @@ class _MobileWebLogin extends StatefulWidget {
 
 class _MobileWebLoginState extends State<_MobileWebLogin> {
   bool done = false;
+  bool _checking = false;
+  bool signingIn = false;
+  int _netTries = 0;
   InAppWebViewController? ctl;
   String? note;
 
   Future<void> _check([Uri? current]) async {
-    if (done) return;
-    final c = await AppState.readCookies(current);
-    if (c == null) return;
-    done = true;
-    final ok = await widget.state.loginWithCookie(c);
-    if (!ok) {
-      done = false;
-      if (mounted) setState(() => note = 'Signed in, but TeraBox did not accept the session. Try again.');
+    if (done || _checking) return;
+    _checking = true;
+    try {
+      final c = await AppState.readCookies(current);
+      if (c == null) return;
+      done = true;
+      if (mounted) setState(() { signingIn = true; note = null; });
+      var res = await widget.state.loginWithCookie(c);
+      // A slow network is not a failed login: wait and try again.
+      while (res == 'network' && _netTries < 3) {
+        _netTries++;
+        if (mounted) setState(() => note = 'TeraBox is slow. Trying again…');
+        await Future<void>.delayed(const Duration(seconds: 3));
+        res = await widget.state.loginWithCookie(c);
+      }
+      if (res != 'ok') {
+        done = false;
+        _netTries = 0;
+        if (mounted) {
+          setState(() {
+            signingIn = false;
+            note = res == 'network'
+                ? 'TeraBox is slow or unreachable. Check your connection, then tap “I have signed in”.'
+                : 'Signed in, but TeraBox did not accept the session. Try again.';
+          });
+        }
+      }
+    } finally {
+      _checking = false;
     }
   }
 
@@ -107,7 +131,7 @@ class _MobileWebLoginState extends State<_MobileWebLogin> {
     return Scaffold(
       appBar: AppBar(
         title: const Text('Sign in to TeraBox'),
-        leading: IconButton(icon: const Icon(Icons.arrow_back), onPressed: widget.onBack),
+        leading: IconButton(icon: const Icon(Icons.arrow_back), onPressed: signingIn ? null : widget.onBack),
         actions: [
           PopupMenuButton<String>(
             tooltip: 'Other pages',
@@ -121,41 +145,60 @@ class _MobileWebLoginState extends State<_MobileWebLogin> {
           ),
         ],
       ),
-      body: Column(children: [
-        Container(
-          width: double.infinity,
-          color: Theme.of(context).colorScheme.secondaryContainer,
-          padding: const EdgeInsets.all(12),
-          child: Text(
-            note ??
-                'Tap “Log in” on the TeraBox page (use the page’s ☰ menu if you don’t see it) and sign in. '
-                    'This is a one-time sign-in: the TeraBox app’s own login can’t be shared with other apps. '
-                    'You will continue automatically.',
-            style: TextStyle(color: Theme.of(context).colorScheme.onSecondaryContainer),
-          ),
-        ),
-        Expanded(
-          child: InAppWebView(
-            initialUrlRequest: URLRequest(url: WebUri(widget.state.loginUrl)),
-            initialSettings: InAppWebViewSettings(
-              javaScriptEnabled: true,
-              thirdPartyCookiesEnabled: true,
-              sharedCookiesEnabled: true,
-              // Desktop layout shows a visible "Log in" button in the header.
-              preferredContentMode: UserPreferredContentMode.DESKTOP,
+      body: Stack(children: [
+        Column(children: [
+          Container(
+            width: double.infinity,
+            color: Theme.of(context).colorScheme.secondaryContainer,
+            padding: const EdgeInsets.all(12),
+            child: Text(
+              note ??
+                  'Tap “Log in” on the TeraBox page (use the page’s ☰ menu if you don’t see it) and sign in. '
+                      'This is a one-time sign-in: the TeraBox app’s own login can’t be shared with other apps. '
+                      'You will continue automatically.',
+              style: TextStyle(color: Theme.of(context).colorScheme.onSecondaryContainer),
             ),
-            onWebViewCreated: (c) => ctl = c,
-            onLoadStop: (c, url) => _check(url?.uriValue),
-            onUpdateVisitedHistory: (c, url, _) => _check(url?.uriValue),
           ),
-        ),
-        SafeArea(
-          top: false,
-          child: TextButton(
-            onPressed: () => _check(),
-            child: const Text('I have signed in — continue'),
+          Expanded(
+            child: InAppWebView(
+              initialUrlRequest: URLRequest(url: WebUri(widget.state.loginUrl)),
+              initialSettings: InAppWebViewSettings(
+                javaScriptEnabled: true,
+                thirdPartyCookiesEnabled: true,
+                sharedCookiesEnabled: true,
+                // Desktop layout shows a visible "Log in" button in the header.
+                preferredContentMode: UserPreferredContentMode.DESKTOP,
+              ),
+              onWebViewCreated: (c) => ctl = c,
+              onLoadStop: (c, url) => _check(url?.uriValue),
+              onUpdateVisitedHistory: (c, url, _) => _check(url?.uriValue),
+            ),
           ),
-        ),
+          SafeArea(
+            top: false,
+            child: TextButton(
+              onPressed: signingIn ? null : () => _check(),
+              child: const Text('I have signed in — continue'),
+            ),
+          ),
+        ]),
+        // Feedback the moment the cookie is found, instead of a frozen page.
+        if (signingIn)
+          Positioned.fill(
+            child: ColoredBox(
+              color: Theme.of(context).colorScheme.surface,
+              child: Center(
+                child: ListenableBuilder(
+                  listenable: widget.state,
+                  builder: (_, __) => Column(mainAxisSize: MainAxisSize.min, children: [
+                    const CircularProgressIndicator(),
+                    const SizedBox(height: 18),
+                    Text(note ?? widget.state.status),
+                  ]),
+                ),
+              ),
+            ),
+          ),
       ]),
     );
   }

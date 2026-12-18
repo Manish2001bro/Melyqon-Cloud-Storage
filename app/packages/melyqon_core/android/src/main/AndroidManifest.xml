@@ -1,6 +1,13 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <application android:networkSecurityConfig="@xml/melyqon_network_security">
+        <service
+            android:name="com.melyqon.cloudstorage.core.TransferService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
         <!-- Shows Melyqon Cloud Storage in the system Files app and every
              app's file picker (Android's replacement for a mounted drive). -->
         <provider

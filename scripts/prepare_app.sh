@@ -54,6 +54,9 @@ GRV
   done
   M=android/app/src/main/AndroidManifest.xml
   sed -i "s/android:label=\"cloudstorage\"/android:label=\"$APP_NAME\"/" "$M"
+  # Android Auto Backup restores the encrypted login store without its Keystore
+  # key, which silently logs the user out after a reinstall/restore.
+  grep -q 'android:allowBackup' "$M" || sed -i 's/<application/<application android:allowBackup="false"/' "$M"
   for f in android/app/build.gradle.kts android/app/build.gradle; do
     [ -f "$f" ] || continue
     sed -i -E 's/minSdk(Version)?[ =]+flutter\.minSdkVersion/minSdk = 26/' "$f"

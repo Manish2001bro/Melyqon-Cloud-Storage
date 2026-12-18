@@ -164,3 +164,40 @@ sign-in; the library index lives in memory (fine to ~100k files).
   concurrent library refreshes could be dropped; re-unlock leaked the previous
   catalog; "old downloads" cleanup could have offered to delete iPhone
   downloads; a data race in the new reader (found by the race detector).
+
+## v1.4: copy-free uploads, honest progress, sign-in that sticks
+
+* **Android uploads no longer copy anything.** A native picker returns content
+  URIs; the app hands the engine a detached file descriptor of each one and the
+  engine reads the file straight from its source, hashing and encrypting in one
+  pass. Previews are made from the URI too (BitmapFactory sampling, so even a
+  50 MP photo decodes small). A foreground service keeps the process alive
+  while transfers run, so backgrounding the app no longer stops a big upload.
+  iPhone still goes through `file_picker`, which copies picked files to its
+  temporary folder until the upload ends.
+* **Progress is honest.** The old bar counted bytes *read*, which runs ahead of
+  bytes *uploaded* by the chunks in flight; on a slow link it hit 100% minutes
+  early and then sat there. Progress now holds those chunks back, shows speed
+  and time left, shows "Finishing…" while TeraBox confirms the file, gives up
+  with a clear error if the server never confirms for 10 minutes, and drops any
+  job the engine no longer knows instead of leaving a stuck card.
+* **Sign-in sticks.** Root causes fixed: (1) a re-issued session cookie was
+  never saved if it changed before the home screen appeared, so the next launch
+  used a dead cookie; it is now saved right after sign-in, whenever the engine
+  has a new one, and when the app goes to the background. (2) *Any* error,
+  including a slow network, used to count as "session expired" and sent the user
+  back to sign-in; now only TeraBox's explicit "not logged in" does, and a slow
+  network shows a retrying screen and keeps the session. (3) Android Auto Backup
+  could restore the encrypted login store without its key; it is disabled.
+* **Sign-in is faster and shows what it is doing.** Unlock uses one request
+  instead of two (the vault file is cached between status and unlock), every
+  request has a timeout, the web view shows a "Signing you in…" screen the
+  moment the cookie is found, and silent refresh is bounded to about 20 s.
+* **Diagnostics.** Settings > Copy diagnostics puts timings and errors (never
+  secrets) on the clipboard, so "it took minutes" can be traced to the exact step.
+* **Photos tab** groups by month like a camera roll.
+
+Known limits: the source of any remaining slowness on TeraBox's side (their API
+latency from your network) can only be seen in the diagnostics log. Android 13+
+asks permission to show the transfer notification; transfers still run if it is
+denied.

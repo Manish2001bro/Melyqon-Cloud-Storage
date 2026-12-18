@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rclone/rclone/backend/terabox/api"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/operations"
 	"github.com/rclone/rclone/fs/rc"
@@ -42,6 +43,7 @@ func registerRC() {
 		rc.Add(rc.Call{Path: "melyqon/" + path, Title: title, Fn: fn})
 	}
 	add("state", "Engine state", rcState)
+	add("diag/log", "Recent engine events (no secrets)", rcDiagLog)
 	add("profile/refresh", "Fetch the signed endpoint profile now", rcProfileRefresh)
 	add("session/set", "Install a session cookie and verify it", rcSessionSet)
 	add("session/export", "Return the current (possibly rolled) cookie", rcSessionExport)
@@ -100,16 +102,30 @@ func rcProfileRefresh(ctx context.Context, in rc.Params) (rc.Params, error) {
 	return ok("version", p.Version), nil
 }
 
+// isAuthError separates "TeraBox says this session is dead" from a network or
+// server hiccup. Only the first may log the user out; the second must not.
+func isAuthError(err error) bool {
+	return err != nil && api.ErrIsNum(err, -6)
+}
+
 func rcSessionSet(ctx context.Context, in rc.Params) (rc.Params, error) {
 	cookie, err := in.GetString("cookie")
 	if err != nil {
 		return nil, err
 	}
-	if err := setSession(ctx, cookie); err != nil {
-		e.mu.Lock()
-		e.session = SessionExpired
-		e.mu.Unlock()
-		return fail("session_invalid", err.Error()), nil
+	defer timed("session/set")()
+	// Never wait minutes on a bad network: fail fast, the app retries.
+	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := setSession(cctx, cookie); err != nil {
+		diagf("session/set failed: %v", err)
+		if isAuthError(err) {
+			e.mu.Lock()
+			e.session = SessionExpired
+			e.mu.Unlock()
+			return fail("session_invalid", err.Error()), nil
+		}
+		return fail("network", err.Error()), nil
 	}
 	return ok(), nil
 }
@@ -131,6 +147,9 @@ func rcSessionClear(ctx context.Context, in rc.Params) (rc.Params, error) {
 	e.mu.Lock()
 	e.cookie, e.session, e.vaultSt = "", SessionNone, VaultUnknown
 	e.mu.Unlock()
+	vfMu.Lock()
+	vfFile = nil
+	vfMu.Unlock()
 	_ = os.RemoveAll(browserProfileDir()) // signing out also forgets the browser session
 	_ = os.Remove(libraryFile())
 	_ = os.Remove(filepath.Join(e.dataDir, "catalog.mqc"))
@@ -182,7 +201,42 @@ var refreshMu sync.Mutex
 
 var errNoVault = errors.New("no vault")
 
+var (
+	vfMu   sync.Mutex
+	vfFile *vault.File
+	vfAt   time.Time
+)
+
+func cachedVaultFile() *vault.File {
+	vfMu.Lock()
+	defer vfMu.Unlock()
+	if vfFile != nil && time.Since(vfAt) < 2*time.Minute {
+		return vfFile
+	}
+	return nil
+}
+
+func storeVaultFile(f *vault.File) {
+	vfMu.Lock()
+	vfFile, vfAt = f, time.Now()
+	vfMu.Unlock()
+}
+
+// readVaultFile fetches the vault descriptor. status -> unlock used to read it
+// twice over the network; the second read now comes from memory.
 func readVaultFile(ctx context.Context) (*vault.File, error) {
+	if c := cachedVaultFile(); c != nil {
+		return c, nil
+	}
+	defer timed("vault file read")()
+	vf, err := readVaultFileRemote(ctx)
+	if err == nil {
+		storeVaultFile(vf)
+	}
+	return vf, err
+}
+
+func readVaultFileRemote(ctx context.Context) (*vault.File, error) {
 	f, err := rawFs(ctx)
 	if err != nil {
 		return nil, err
@@ -235,7 +289,11 @@ func writeVaultFile(ctx context.Context, vf *vault.File) error {
 			return err
 		}
 	}
-	return operations.MoveFile(ctx, f, f, vault.RemotePath, tmp)
+	if err := operations.MoveFile(ctx, f, f, vault.RemotePath, tmp); err != nil {
+		return err
+	}
+	storeVaultFile(vf)
+	return nil
 }
 
 func rcVaultStatus(ctx context.Context, in rc.Params) (rc.Params, error) {
@@ -260,7 +318,8 @@ func rcVaultCreate(ctx context.Context, in rc.Params) (rc.Params, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := readVaultFile(ctx); err == nil {
+	// Creating must look at the real account, never at a cached copy.
+	if _, err := readVaultFileRemote(ctx); err == nil {
 		return fail("vault_exists", "a vault already exists on this account"), nil
 	} else if !errors.Is(err, errNoVault) {
 		return fail("vault_unreadable", err.Error()), nil

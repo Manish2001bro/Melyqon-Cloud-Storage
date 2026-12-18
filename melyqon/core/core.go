@@ -137,12 +137,14 @@ func Init(ctx context.Context, o Options) error {
 }
 
 func onAuthFailure(string) {
+	diagf("TeraBox rejected the session (errno -6)")
 	e.mu.Lock()
 	e.session = SessionExpired
 	e.mu.Unlock()
 }
 
 func onCookieUpdate(_, cookie string) {
+	diagf("TeraBox re-issued the session cookie; adopted it")
 	e.mu.Lock()
 	e.cookie = cookie
 	e.cookieRev++
@@ -206,6 +208,9 @@ func activateVault(dek []byte) {
 }
 
 func lockVault() {
+	vfMu.Lock()
+	vfFile = nil
+	vfMu.Unlock()
 	closeCatalog()
 	clearThumbCache() // decrypted previews never outlive an unlocked session
 	invalidateLibrary()

@@ -6,7 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// is ever written to a file by Melyqon.
 class SecureVault {
   static const _s = FlutterSecureStorage(
-    aOptions: AndroidOptions(encryptedSharedPreferences: true),
+    aOptions: AndroidOptions(encryptedSharedPreferences: true, resetOnError: true),
     mOptions: MacOsOptions(accessibility: KeychainAccessibility.first_unlock),
     iOptions: IOSOptions(accessibility: KeychainAccessibility.first_unlock),
   );
